@@ -87,6 +87,145 @@ Functions
 	assert.equal(source.includes("return a + b;"), true);
 });
 
+test("indexes Rust imports and functions through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "functions.rs"), `use std::collections::HashMap;
+use crate::model::{Point, Shape};
+
+pub fn translate(point: &Point, dx: f64) -> Point {
+	Point { x: point.x + dx, y: point.y }
+}
+`);
+	const result = await host.index("functions.rs");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  use std::collections::HashMap; [1]
+  use crate::model::{Point, Shape}; [2]
+
+Functions
+  pub fn translate(point: &Point, dx: f64) -> Point [4-6]
+`);
+	assert.doesNotMatch(text(result), /Point \{ x:/);
+});
+
+test("indexes Rust constants, aliases, structs, and enums", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "types.rs"), `pub const MAX_POINTS: usize = 16;
+static mut COUNT: usize = 0;
+pub type PointResult = Result<Point, Error>;
+
+pub struct Point {
+	pub x: f64,
+	pub y: f64,
+}
+
+pub struct Pair(pub f64, pub f64);
+
+pub enum Shape {
+	Circle(f64),
+	Rectangle { width: f64, height: f64 },
+	Empty,
+}
+`);
+	const result = await host.index("types.rs");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Constants
+  pub const MAX_POINTS: usize = 16; [1]
+  static mut COUNT: usize = 0; [2]
+
+Types
+  pub type PointResult = Result<Point, Error>; [3]
+  pub struct Point [5-8]
+    pub x: f64 [6]
+    pub y: f64 [7]
+  pub struct Pair(pub f64, pub f64); [10]
+  pub enum Shape [12-16]
+    Circle(f64) [13]
+    Rectangle { width: f64, height: f64 } [14]
+    Empty [15]
+`);
+});
+
+test("indexes nested Rust modules and their declarations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "modules.rs"), `pub mod geometry {
+	use std::f64::consts::PI;
+	pub const SCALE: f64 = 2.0;
+	pub struct Point {
+		pub x: f64,
+		pub y: f64,
+	}
+	pub fn circumference(radius: f64) -> f64 {
+		2.0 * PI * radius
+	}
+	pub mod nested {
+		pub type Scalar = f64;
+	}
+}
+`);
+	const result = await host.index("modules.rs");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Modules
+  pub mod geometry [1-14]
+    use std::f64::consts::PI; [2]
+    pub const SCALE: f64 = 2.0; [3]
+    pub struct Point [4-7]
+      pub x: f64 [5]
+      pub y: f64 [6]
+    pub fn circumference(radius: f64) -> f64 [8-10]
+    pub mod nested [11-13]
+      pub type Scalar = f64; [12]
+`);
+	assert.doesNotMatch(text(result), /2\.0 \* PI \* radius/);
+});
+
+test("indexes Rust traits, impl blocks, and their members", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "traits.rs"), `pub trait Shape {
+	type Output;
+	const NAME: &'static str;
+	fn area(&self) -> f64;
+	fn describe(&self) -> String {
+		format!("{}: {}", Self::NAME, self.area())
+	}
+}
+
+impl Shape for Point {
+	type Output = f64;
+	const NAME: &'static str = "point";
+	fn area(&self) -> f64 {
+		self.x * self.y
+	}
+}
+
+impl Point {
+	pub fn new(x: f64, y: f64) -> Self {
+		Self { x, y }
+	}
+}
+`);
+	const result = await host.index("traits.rs");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  pub trait Shape [1-8]
+    type Output; [2]
+    const NAME: &'static str; [3]
+    fn area(&self) -> f64; [4]
+    fn describe(&self) -> String [5-7]
+  impl Shape for Point [10-16]
+    type Output = f64; [11]
+    const NAME: &'static str = "point"; [12]
+    fn area(&self) -> f64 [13-15]
+  impl Point [18-22]
+    pub fn new(x: f64, y: f64) -> Self [19-21]
+`);
+	assert.doesNotMatch(text(result), /format!|self\.x \* self\.y|Self \{ x, y \}/);
+});
+
 test("distinguishes variables, aggregate declarations, and valid unhandled constructs", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -125,24 +264,30 @@ test("returns an empty index for empty and comment-only files", async (t) => {
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "empty.c"), "");
 	await writeFile(join(host.directory, "comments.h"), "// comment only\n/* and another */\n");
+	await writeFile(join(host.directory, "empty.rs"), "");
+	await writeFile(join(host.directory, "comments.rs"), "// comment only\n/* and another */\n");
 	assert.equal(text(await host.index("empty.c")), "(empty index)");
 	assert.equal(text(await host.index("comments.h")), "(empty index)");
+	assert.equal(text(await host.index("empty.rs")), "(empty index)");
+	assert.equal(text(await host.index("comments.rs")), "(empty index)");
 });
 
 test("returns concise errors without partial indexes", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "broken.c"), "int valid;\nint broken( {\n");
+	await writeFile(join(host.directory, "broken.rs"), "fn valid() {}\nfn broken( {\n");
 	await writeFile(join(host.directory, "notes.txt"), "int valid;\n");
 	for (const [path, message] of [
 		["missing.c", /Unable to index missing\.c:/],
 		["notes.txt", /^Unsupported file type: notes\.txt$/],
 		["broken.c", /C syntax error/],
+		["broken.rs", /Rust syntax error/],
 	]) {
 		const result = await host.index(path);
 		assert.equal(result.isError, true);
 		assert.match(text(result), message);
-		assert.doesNotMatch(text(result), /Includes|Macros|Types|Functions|int valid/);
+		assert.doesNotMatch(text(result), /Includes|Macros|Constants|Modules|Types|Functions|valid/);
 	}
 });
 
