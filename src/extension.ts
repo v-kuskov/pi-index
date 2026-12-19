@@ -17,7 +17,7 @@ export default function registerExtension(pi: ExtensionAPI): void {
 	const tool: IndexTool = {
 		name: "index",
 		label: "Index source file",
-		description: "Return a compact Tree-sitter structural index for a C, C++, or Rust source file.",
+		description: "Return a compact tree-sitter structural index for a C, C++, or Rust source file. Shows all types, functions, constants, and their line ranges without function bodies or doc comments. Use this first for any source file to get a structural map, then use `read` to read specific section.",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		parameters: inputSchema(),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
