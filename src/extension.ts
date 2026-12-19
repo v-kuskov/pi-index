@@ -3,6 +3,7 @@ import { extname, resolve } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import Parser from "tree-sitter";
 import C from "tree-sitter-c";
+import Cpp from "tree-sitter-cpp";
 import Rust from "tree-sitter-rust";
 import { Type } from "typebox";
 
@@ -10,8 +11,14 @@ const MAX_BYTES = 32768;
 const MAX_LINES = 1000;
 const OMISSION = "... [index truncated] ...";
 
+function parse(parser: Parser, language: unknown, source: string): Parser.Tree {
+	parser.setLanguage(language);
+	// The 0.21 native binding sizes its UTF-16 buffer in bytes, not characters.
+	return parser.parse(source, undefined, { bufferSize: Math.max(32768, source.length * 2 + 2) });
+}
+
 type Entry = {
-	section: "Includes" | "Macros" | "Constants" | "Modules" | "Types" | "Functions";
+	section: "Includes" | "Macros" | "Constants" | "Modules" | "Namespaces" | "Types" | "Functions";
 	text: string;
 	range: string;
 	children?: Entry[];
@@ -38,7 +45,7 @@ function range(node: Parser.SyntaxNode): string {
 function header(node: Parser.SyntaxNode): string {
 	const body = node.childForFieldName("body");
 	return clean(node.children
-		.filter((child) => !body || child.endIndex <= body.startIndex)
+		.filter((child) => child.type !== "{" && (!body || child.endIndex <= body.startIndex))
 		.map((child) => child.text)
 		.join(" "));
 }
@@ -86,17 +93,21 @@ function aggregate(node: Parser.SyntaxNode): Entry | undefined {
 	};
 }
 
+function renderEntry(entry: Entry, depth = 1): string[] {
+	return [
+		`${"  ".repeat(depth)}${entry.text} ${entry.range}`,
+		...(entry.children ?? []).flatMap((child) => renderEntry(child, depth + 1)),
+	];
+}
+
 function render(entries: Entry[]): string {
 	if (entries.length === 0) return "(empty index)";
 	const sections: string[] = [];
-	for (const section of ["Includes", "Macros", "Constants", "Modules", "Types", "Functions"] as const) {
+	for (const section of ["Includes", "Macros", "Constants", "Modules", "Types", "Namespaces", "Functions"] as const) {
 		const selected = entries.filter((entry) => entry.section === section);
 		if (selected.length === 0) continue;
-		const lines = (items: Entry[], depth: number): string[] => items.flatMap((entry) => [
-			`${"  ".repeat(depth)}${entry.text} ${entry.range}`,
-			...lines(entry.children ?? [], depth + 1),
-		]);
-		sections.push([section, ...lines(selected, 1)].join("\n"));
+		const lines = selected.flatMap((entry) => renderEntry(entry));
+		sections.push([section, ...lines].join("\n"));
 	}
 	return `${sections.join("\n\n")}\n`;
 }
@@ -166,17 +177,14 @@ function rustEntries(nodes: Parser.SyntaxNode[]): Entry[] {
 
 function indexRust(source: string): string {
 	const parser = new Parser();
-	parser.setLanguage(Rust as unknown as Parser.Language);
-	const tree = parser.parse(source);
+	const tree = parse(parser, Rust, source);
 	if (tree.rootNode.hasError) throw new Error("Rust syntax error");
 	return truncate(render(rustEntries(tree.rootNode.namedChildren)));
 }
 
 function indexC(source: string): string {
 	const parser = new Parser();
-	// The grammar's declarations expose its native handle as unknown.
-	parser.setLanguage(C as unknown as Parser.Language);
-	const tree = parser.parse(source);
+	const tree = parse(parser, C, source);
 	if (tree.rootNode.hasError) throw new Error("C syntax error");
 	const entries: Entry[] = [];
 	for (const node of tree.rootNode.namedChildren) {
@@ -205,22 +213,108 @@ function indexC(source: string): string {
 	return truncate(render(entries));
 }
 
+function indexCpp(source: string): string {
+	const parser = new Parser();
+	const tree = parse(parser, Cpp, source);
+	if (tree.rootNode.hasError) throw new Error("C++ syntax error");
+	const entries: Entry[] = [];
+	const declaration = (node: Parser.SyntaxNode): Entry | undefined => {
+		if (node.type === "template_declaration") {
+			const parameters = node.childForFieldName("parameters");
+			const declared = node.namedChildren.find((child) => child !== parameters);
+			const entry = declared ? declaration(declared) : undefined;
+			return entry && parameters ? { ...entry, text: clean(`template ${parameters.text} ${entry.text}`), range: range(node) } : entry;
+		}
+		if (node.type === "function_definition") {
+			return { section: "Functions", text: header(node), range: range(node) };
+		}
+		if (node.type === "declaration" && isFunctionDeclarator(node.childForFieldName("declarator"))) {
+			return { section: "Functions", text: clean(node.text), range: range(node) };
+		}
+		if (node.type === "namespace_definition") {
+			const body = node.childForFieldName("body");
+			return {
+				section: "Namespaces",
+				text: header(node),
+				range: range(node),
+				children: (body?.namedChildren ?? []).flatMap((child) => {
+					const entry = declaration(child);
+					return entry ? [entry] : [];
+				}),
+			};
+		}
+		if (node.type === "field_declaration") {
+			const type = node.childForFieldName("type");
+			if (type?.type === "class_specifier" || type?.type === "struct_specifier") {
+				return declaration(type);
+			}
+			return {
+				section: isFunctionDeclarator(node.childForFieldName("declarator")) ? "Functions" : "Types",
+				text: clean(node.text),
+				range: range(node),
+			};
+		}
+		if (node.type === "enum_specifier") {
+			const body = node.childForFieldName("body");
+			if (!body) return undefined;
+			return {
+				section: "Types",
+				text: header(node),
+				range: range(node),
+				children: body.namedChildren.map((child) => ({
+					section: "Types" as const,
+					text: clean(child.text),
+					range: range(child),
+				})),
+			};
+		}
+		if (node.type === "alias_declaration") {
+			return { section: "Types", text: clean(node.text), range: range(node) };
+		}
+		if (node.type === "class_specifier" || node.type === "struct_specifier") {
+			const body = node.childForFieldName("body");
+			if (!body) return undefined;
+			return {
+				section: "Types",
+				text: header(node),
+				range: range(node),
+				children: body.namedChildren.flatMap((child) => {
+					const entry = declaration(child);
+					return entry ? [entry] : [];
+				}),
+			};
+		}
+		return undefined;
+	};
+	for (const node of tree.rootNode.namedChildren) {
+		if (node.type === "preproc_include") {
+			entries.push({ section: "Includes", text: clean(node.text), range: range(node) });
+		} else {
+			const entry = declaration(node);
+			if (entry) entries.push(entry);
+		}
+	}
+	return truncate(render(entries));
+}
+
 export default function registerExtension(pi: ExtensionAPI): void {
 	const tool: IndexTool = {
 		name: "index",
 		label: "Index source file",
-		description: "Return a compact Tree-sitter structural index for a C or Rust source file.",
+		description: "Return a compact Tree-sitter structural index for a C, C++, or Rust source file.",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		parameters: inputSchema(),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			try {
 				const extension = extname(params.path).toLowerCase();
-				if (extension !== ".c" && extension !== ".h" && extension !== ".rs") {
+				if (![".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".rs"].includes(extension)) {
 					return { content: [{ type: "text", text: `Unsupported file type: ${params.path}` }], details: undefined, isError: true };
 				}
 				const path = resolve(ctx.cwd, params.path.replace(/^@/, ""));
 				const source = await readFile(path, "utf8");
-				const output = extension === ".rs" ? indexRust(source) : indexC(source);
+				const output = extension === ".rs"
+					? indexRust(source)
+					: extension === ".c" || extension === ".h" ? indexC(source) : indexCpp(source);
 				return { content: [{ type: "text", text: output }], details: undefined };
 			} catch (error) {
 				return {

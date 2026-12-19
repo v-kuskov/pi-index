@@ -45,6 +45,137 @@ test("registers one read-only index tool with one path argument", async (t) => {
 	assert.deepEqual(host.tool.parameters.required, ["path"]);
 });
 
+test("indexes C++ includes and namespaced functions through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "namespace.cpp"), `#include <vector>
+
+namespace demo {
+int twice(int value) {
+	return value * 2;
+}
+}
+
+int free_function();
+`);
+	const result = await host.index("namespace.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include <vector> [1]
+
+Namespaces
+  namespace demo [3-7]
+    int twice(int value) [4-6]
+
+Functions
+  int free_function(); [9]
+`);
+	assert.doesNotMatch(text(result), /return value \* 2/);
+});
+
+test("indexes C++ classes and their members through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "counter.cpp"), `class Counter {
+public:
+	explicit Counter(int start);
+	int value() const {
+		return value_;
+	}
+private:
+	int value_;
+};
+`);
+	const result = await host.index("counter.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  class Counter [1-9]
+    explicit Counter(int start); [3]
+    int value() const [4-6]
+    int value_; [8]
+`);
+	assert.doesNotMatch(text(result), /return value_|public:|private:/);
+});
+
+test("indexes C++ enums and aliases through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "types.cpp"), `enum class Color : unsigned {
+	Red,
+	Green = 2,
+};
+using Size = unsigned long;
+`);
+	const result = await host.index("types.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  enum class Color : unsigned [1-4]
+    Red [2]
+    Green = 2 [3]
+  using Size = unsigned long; [5]
+`);
+});
+
+test("indexes C++ template declarations through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "templates.cpp"), `template <typename T>
+T identity(T value) {
+	return value;
+}
+template <typename T>
+class Box {
+public:
+	T get() const;
+};
+template <typename T>
+using Ptr = T*;
+`);
+	const result = await host.index("templates.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  template <typename T> class Box [5-9]
+    T get() const; [8]
+  template <typename T> using Ptr = T*; [10-11]
+
+Functions
+  template <typename T> T identity(T value) [1-4]
+`);
+	assert.doesNotMatch(text(result), /return value|public:/);
+});
+
+test("retains nested C++ namespace and class declarations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "nested.cpp"), `namespace outer {
+namespace inner {
+struct Item {
+	int value;
+};
+}
+}
+class Wrapper {
+public:
+	struct Nested {
+		int value;
+	};
+};
+`);
+	const result = await host.index("nested.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  class Wrapper [8-13]
+    struct Nested [10-12]
+      int value; [11]
+
+Namespaces
+  namespace outer [1-7]
+    namespace inner [2-6]
+      struct Item [3-5]
+        int value; [4]
+`);
+});
+
 test("indexes common C declarations through the registered tool", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -272,6 +403,16 @@ test("returns an empty index for empty and comment-only files", async (t) => {
 	assert.equal(text(await host.index("comments.rs")), "(empty index)");
 });
 
+test("reports C++ syntax errors without partial indexes", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "broken.cpp"), "int valid();\nclass Broken {\n");
+	const result = await host.index("broken.cpp");
+	assert.equal(result.isError, true);
+	assert.match(text(result), /C\+\+ syntax error/);
+	assert.doesNotMatch(text(result), /int valid|Types|Functions/);
+});
+
 test("returns concise errors without partial indexes", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -289,6 +430,20 @@ test("returns concise errors without partial indexes", async (t) => {
 		assert.match(text(result), message);
 		assert.doesNotMatch(text(result), /Includes|Macros|Constants|Modules|Types|Functions|valid/);
 	}
+});
+
+test("applies output limits to C++ indexes", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const source = Array.from({ length: 1100 }, (_, i) => `int function_${i}();`).join("\n");
+	await writeFile(join(host.directory, "many.cpp"), source);
+	const result = await host.index("many.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.equal(output.split("\n").length <= 1000, true);
+	assert.equal(Buffer.byteLength(output) <= 32768, true);
+	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
+	assert.doesNotMatch(output, /function_1099/);
 });
 
 test("visibly truncates output at 1000 lines", async (t) => {

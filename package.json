@@ -16,9 +16,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "tree-sitter": "0.22.4",
-    "tree-sitter-c": "0.23.4",
-    "tree-sitter-rust": "0.23.2"
+    "tree-sitter": "0.21.1",
+    "tree-sitter-c": "0.23.2",
+    "tree-sitter-cpp": "0.23.4",
+    "tree-sitter-rust": "0.23.1"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "*",
