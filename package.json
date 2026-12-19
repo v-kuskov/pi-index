@@ -2,6 +2,12 @@
   "name": "index",
   "version": "0.1.0",
   "private": true,
+  "description": "A read-only Pi tool for compact Tree-sitter structural indexes of C, C++, and Rust source files.",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/v-kuskov/pi-index.git"
+  },
   "type": "module",
   "keywords": [
     "pi-package"

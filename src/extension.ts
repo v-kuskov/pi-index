@@ -1,3 +1,6 @@
+// Copyright (C) 2026 v-kuskov/pi-index contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
