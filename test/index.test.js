@@ -218,6 +218,41 @@ Functions
 	assert.equal(source.includes("return a + b;"), true);
 });
 
+test("indexes declarations inside C and C++ include guards", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "guarded.h"), `#ifndef GUARDED_H
+#define GUARDED_H
+#include <stdio.h>
+typedef unsigned long Size;
+struct Point { int x; };
+int get_point(void);
+#endif
+`);
+	await writeFile(join(host.directory, "guarded.hpp"), `#ifndef GUARDED_HPP
+#define GUARDED_HPP
+#include <string>
+class Point { public: int x; int get() const; };
+#endif
+`);
+
+	const c = await host.index("guarded.h");
+	assert.notEqual(c.isError, true);
+	assert.match(text(c), /#include <stdio\.h> \[3\]/);
+	assert.match(text(c), /typedef unsigned long Size; \[4\]/);
+	assert.match(text(c), /struct Point \[5\]/);
+	assert.match(text(c), /int get_point\(void\); \[6\]/);
+	assert.doesNotMatch(text(c), /#ifndef|#endif/);
+
+	const cpp = await host.index("guarded.hpp");
+	assert.notEqual(cpp.isError, true);
+	assert.match(text(cpp), /#include <string> \[3\]/);
+	assert.match(text(cpp), /class Point \[4\]/);
+	assert.match(text(cpp), /int x; \[4\]/);
+	assert.match(text(cpp), /int get\(\) const; \[4\]/);
+	assert.doesNotMatch(text(cpp), /#ifndef|#endif/);
+});
+
 test("indexes Rust imports and functions through the registered tool", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());

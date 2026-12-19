@@ -185,13 +185,12 @@ function indexRust(source: string): string {
 	return truncate(render(rustEntries(tree.rootNode.namedChildren)));
 }
 
-function indexC(source: string): string {
-	const parser = new Parser();
-	const tree = parse(parser, C, source);
-	if (tree.rootNode.hasError) throw new Error("C syntax error");
+function cEntries(nodes: Parser.SyntaxNode[]): Entry[] {
 	const entries: Entry[] = [];
-	for (const node of tree.rootNode.namedChildren) {
-		if (node.type === "preproc_include" || node.type === "preproc_def" || node.type === "preproc_function_def") {
+	for (const node of nodes) {
+		if (["preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"].includes(node.type)) {
+			entries.push(...cEntries(node.namedChildren));
+		} else if (node.type === "preproc_include" || node.type === "preproc_def" || node.type === "preproc_function_def") {
 			entries.push({
 				section: node.type === "preproc_include" ? "Includes" : "Macros",
 				text: clean(node.text),
@@ -213,7 +212,14 @@ function indexC(source: string): string {
 			if (aggregateEntry) entries.push(aggregateEntry);
 		}
 	}
-	return truncate(render(entries));
+	return entries;
+}
+
+function indexC(source: string): string {
+	const parser = new Parser();
+	const tree = parse(parser, C, source);
+	if (tree.rootNode.hasError) throw new Error("C syntax error");
+	return truncate(render(cEntries(tree.rootNode.namedChildren)));
 }
 
 function indexCpp(source: string): string {
@@ -289,14 +295,17 @@ function indexCpp(source: string): string {
 		}
 		return undefined;
 	};
-	for (const node of tree.rootNode.namedChildren) {
-		if (node.type === "preproc_include") {
-			entries.push({ section: "Includes", text: clean(node.text), range: range(node) });
-		} else {
-			const entry = declaration(node);
-			if (entry) entries.push(entry);
+	const declarations = (nodes: Parser.SyntaxNode[]): Entry[] => nodes.flatMap((node) => {
+		if (["preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"].includes(node.type)) {
+			return declarations(node.namedChildren);
 		}
-	}
+		if (node.type === "preproc_include") {
+			return [{ section: "Includes" as const, text: clean(node.text), range: range(node) }];
+		}
+		const entry = declaration(node);
+		return entry ? [entry] : [];
+	});
+	entries.push(...declarations(tree.rootNode.namedChildren));
 	return truncate(render(entries));
 }
 
