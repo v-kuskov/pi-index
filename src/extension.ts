@@ -26,17 +26,12 @@ function clean(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function point(row: number, column: number): string {
-	return `${row + 1}:${column + 1}`;
-}
-
 function range(node: Parser.SyntaxNode): string {
-	let end = node.endPosition;
-	// Tree-sitter end positions are exclusive; directives also include their newline.
-	if (end.column === 0 && end.row > node.startPosition.row) {
-		end = { row: end.row - 1, column: Buffer.byteLength(node.text.split("\n").at(-2) ?? "") };
-	}
-	return `[${point(node.startPosition.row, node.startPosition.column)}-${end.row + 1}:${end.column}]`;
+	const start = node.startPosition.row + 1;
+	let end = node.endPosition.row + 1;
+	// End positions are exclusive when a node includes its trailing newline.
+	if (node.endPosition.column === 0 && end > start) end--;
+	return start === end ? `[${start}]` : `[${start}-${end}]`;
 }
 
 function header(node: Parser.SyntaxNode): string {

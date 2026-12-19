@@ -56,32 +56,32 @@ test("indexes common C declarations through the registered tool", async (t) => {
 	assert.notEqual(first.isError, true);
 	assert.equal(text(first), text(second));
 	assert.equal(text(first), `Includes
-  #include <stdio.h> [1:1-1:18]
-  #include "local.h" [2:1-2:18]
+  #include <stdio.h> [1]
+  #include "local.h" [2]
 
 Macros
-  #define MAX_POINTS 16 [4:1-4:21]
-  #define SCALE(x) ((x) * 2) [5:1-5:26]
+  #define MAX_POINTS 16 [4]
+  #define SCALE(x) ((x) * 2) [5]
 
 Types
-  typedef unsigned long Size; [7:1-7:27]
-  typedef struct Point Point; [8:1-8:27]
-  struct Point [10:1-13:1]
-    int x; [11:2-11:7]
-    int y; [12:2-12:7]
-  union Value [15:1-18:1]
-    int integer; [16:2-16:13]
-    double real; [17:2-17:13]
-  enum Color [20:1-24:1]
-    RED [21:2-21:4]
-    GREEN = 2 [22:2-22:10]
-    BLUE [23:2-23:5]
+  typedef unsigned long Size; [7]
+  typedef struct Point Point; [8]
+  struct Point [10-13]
+    int x; [11]
+    int y; [12]
+  union Value [15-18]
+    int integer; [16]
+    double real; [17]
+  enum Color [20-24]
+    RED [21]
+    GREEN = 2 [22]
+    BLUE [23]
 
 Functions
-  int add(int a, int b); [26:1-26:22]
-  static const char *label(const struct Point *point); [27:1-27:52]
-  int add(int a, int b) [29:1-31:1]
-  static const char *label(const struct Point *point) [33:1-36:1]
+  int add(int a, int b); [26]
+  static const char *label(const struct Point *point); [27]
+  int add(int a, int b) [29-31]
+  static const char *label(const struct Point *point) [33-36]
 `);
 	assert.doesNotMatch(text(first), /return a \+ b|"point"/);
 	assert.equal(source.includes("return a + b;"), true);
@@ -99,12 +99,12 @@ int (*handler)(int value);
 	const result = await host.index("declarations.c");
 	assert.notEqual(result.isError, true);
 	assert.equal(text(result), `Types
-  struct Item [2:1-2:32]
-    int value; [2:15-2:24]
-  typedef int (*Callback)(int value); [4:1-4:35]
+  struct Item [2]
+    int value; [2]
+  typedef int (*Callback)(int value); [4]
 
 Functions
-  struct Item make_item(int value); [3:1-3:33]
+  struct Item make_item(int value); [3]
 `);
 });
 
@@ -115,8 +115,8 @@ test("indexes members of typedefined aggregates", async (t) => {
 	const result = await host.index("typedef.c");
 	assert.notEqual(result.isError, true);
 	assert.equal(text(result), `Types
-  typedef struct Point; [1:1-3:8]
-    int x; [2:2-2:7]
+  typedef struct Point; [1-3]
+    int x; [2]
 `);
 });
 
