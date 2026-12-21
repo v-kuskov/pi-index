@@ -284,6 +284,327 @@ typedef unsigned long Size;
 	assert.doesNotMatch(text(result), /Tree-sitter warnings/);
 });
 
+test("indexes a representative Unreal reflected type with original signatures and locations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "vehicle-part.h"), `#include "CoreMinimal.h"
+#include "VehiclePart.generated.h"
+
+UCLASS()
+class AVehiclePart : public AActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere, Category = "Movement")
+	float RopeBreakForce;
+
+	UFUNCTION(BlueprintCallable, Category = "Winch")
+	void StartHooking(const FVector& Direction);
+};
+
+int valid();
+`);
+	const result = await host.index("vehicle-part.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "CoreMinimal.h" [1]
+  #include "VehiclePart.generated.h" [2]
+
+Types
+  class AVehiclePart : public AActor [5-14]
+    float RopeBreakForce; [10]
+    void StartHooking(const FVector& Direction); [13]
+
+Functions
+  int valid(); [16]
+`);
+});
+
+test("handles balanced Unreal annotations and ignores macro-like lexical text", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const source = String.raw`// UCLASS() and #include "Comment.generated.h" are documentation.
+const char *Documentation = R"doc(
+UCLASS()
+#include "Raw.generated.h"
+)doc";
+#include "Thing.generated.h"
+UCLASS(BlueprintType, /* ignored ) ] } UCLASS() */ Meta = (ToolTip = "UCLASS()", Values = {1, 2}, Flags = [A, B]))
+class AThing : public AActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere, Meta = (ToolTip = "\") ] }", Array = {1, 2}, Names = {"a", "b"}, Char = ')', Raw = R"tag(UFUNCTION())tag"))
+	float Value;
+	UFUNCTION(BlueprintCallable, Meta = (Keywords = "a,b"))
+	void Run();
+};
+int after();
+`;
+	await writeFile(join(host.directory, "balanced.cpp"), source);
+	const result = await host.index("balanced.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [6]
+
+Types
+  class AThing : public AActor [8-16]
+    float Value; [13]
+    void Run(); [15]
+
+Functions
+  int after(); [17]
+`);
+});
+
+test("does not treat function-local reflected-looking macros as Unreal detection", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "local-class.cpp"), `class Plain {
+	void Run() {
+		UCLASS()
+		class Local {};
+	}
+};
+int after();
+`);
+	const result = await host.index("local-class.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ syntax recovery [3]
+
+Types
+  class Plain [1-6]
+    void Run() [2-5]
+
+Functions
+  int after(); [7]
+`);
+});
+
+test("detects reflected struct and enum headers through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "reflected-struct.h"), `USTRUCT()
+struct FThing
+{
+	GENERATED_BODY()
+	int Value;
+};
+`);
+	await writeFile(join(host.directory, "reflected-enum.h"), `UENUM()
+enum class EThing : uint8
+{
+	One,
+	Two
+};
+`);
+	const structResult = await host.index("reflected-struct.h");
+	const enumResult = await host.index("reflected-enum.h");
+	assert.notEqual(structResult.isError, true);
+	assert.notEqual(enumResult.isError, true);
+	assert.equal(text(structResult), `Types
+  struct FThing [2-6]
+    int Value; [5]
+`);
+	assert.equal(text(enumResult), `Types
+  enum class EThing : uint8 [2-6]
+    One [4]
+    Two [5]
+`);
+});
+
+test("detects Unreal mode from a generated-header include alone", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "generated-only.h"), `#include "Plain.generated.h"
+class Plain {
+public:
+	int Value;
+};
+int after();
+`);
+	const result = await host.index("generated-only.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Plain.generated.h" [1]
+
+Types
+  class Plain [2-5]
+    int Value; [4]
+
+Functions
+  int after(); [6]
+`);
+});
+
+test("does not detect Unreal markers in comments, literals, or export macros alone", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const source = String.raw`const char *Documentation = R"doc(
+#include "Raw.generated.h"
+UCLASS()
+)doc";
+/*
+#include "Comment.generated.h"
+GENERATED_BODY()
+*/
+class TROPHYRC_API Plain {
+public:
+	UPROPERTY(EditAnywhere)
+	int Value;
+};
+int after();
+`;
+	await writeFile(join(host.directory, "not-unreal.cpp"), source);
+	const result = await host.index("not-unreal.cpp");
+	assert.notEqual(result.isError, true);
+	assert.match(text(result), /class TROPHYRC_API Plain \[9-13\]/);
+	assert.match(text(result), /Tree-sitter warnings/);
+	assert.doesNotMatch(text(result), /^\s+int Value;/m);
+});
+
+test("detects a generated-body marker after an initial BOM", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "bom-body.h"), "\uFEFFclass AThing\r\n{\r\n\tGENERATED_BODY()\r\npublic:\r\n\tint Value;\r\n};\r\nint after();\r\n");
+	const result = await host.index("bom-body.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Types
+  class AThing [1-6]
+    int Value; [5]
+
+Functions
+  int after(); [7]
+`);
+});
+
+test("warns about unknown Unreal macros without guessing their declaration kind", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unknown.cpp"), `UCLASS()
+class AThing
+{
+	GENERATED_BODY()
+public:
+	UNKNOWN_MACRO(One, (Two))
+	float Value;
+	UFUNCTION(BlueprintCallable)
+	void Run();
+};
+int after();
+`);
+	const result = await host.index("unknown.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ syntax recovery [6]
+  C++ omitted uncertain construct [6]
+
+Types
+  class AThing [2-10]
+    float Value; [7]
+    void Run(); [9]
+
+Functions
+  int after(); [11]
+`);
+});
+
+test("omits a clean unknown Unreal macro declaration instead of guessing a field", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unknown-clean.cpp"), `UCLASS()
+class AThing
+{
+	GENERATED_BODY()
+public:
+	UNKNOWN_MACRO;
+	int After;
+};
+int after();
+`);
+	const result = await host.index("unknown-clean.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ omitted uncertain construct [6]
+
+Types
+  class AThing [2-8]
+    int After; [7]
+
+Functions
+  int after(); [9]
+`);
+});
+
+test("warns about an unknown top-level Unreal macro and keeps safe neighbors", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unknown-top-level.cpp"), `#include "Thing.generated.h"
+UNKNOWN_MACRO(One)
+int before();
+int after();
+`);
+	const result = await host.index("unknown-top-level.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ syntax recovery [2]
+  C++ omitted uncertain construct [2]
+
+Includes
+  #include "Thing.generated.h" [1]
+
+Functions
+  int before(); [3]
+  int after(); [4]
+`);
+});
+
+test("warns about an unbalanced annotation without guessing recovered declarations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unbalanced.cpp"), `#include "Broken.generated.h"
+int before();
+UCLASS(BlueprintType
+class ABroken
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere)
+	float Value;
+};
+int after();
+`);
+	const result = await host.index("unbalanced.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /omitted uncertain construct \[3(?:-\d+)?\]/i);
+	assert.match(output, /#include "Broken\.generated\.h" \[1\]/);
+	assert.match(output, /int before\(\); \[2\]/);
+	assert.doesNotMatch(output, /^\s+(?:class ABroken|float Value|int after)/m);
+});
+
+test("preserves Unreal source text and locations for BOM, CRLF, Unicode, and non-BMP input", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const source = "\uFEFF#include \"CoreMinimal.h\"\r\n#include \"Café.generated.h\"\r\nUCLASS(Meta = (ToolTip = \"😀\"))\r\nclass ACafé : public AActor\r\n{\r\n\tGENERATED_BODY()\r\npublic:\r\n\tUPROPERTY(EditAnywhere)\r\n\tfloat naïve;\r\n\tUFUNCTION(BlueprintCallable, Meta = (ToolTip = \"😀\"))\r\n\tconst char *Label(const char *Text = \"😀\") const;\r\n};\r\nint after();\r\n";
+	await writeFile(join(host.directory, "unicode-unreal.h"), source);
+	const result = await host.index("unicode-unreal.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "CoreMinimal.h" [1]
+  #include "Café.generated.h" [2]
+
+Types
+  class ACafé : public AActor [4-12]
+    float naïve; [9]
+    const char *Label(const char *Text = "😀") const; [11]
+
+Functions
+  int after(); [13]
+`);
+});
+
 test("returns located warnings and a partial index for an Unreal header", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
