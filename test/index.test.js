@@ -1186,6 +1186,239 @@ test("visibly truncates output within 32768 UTF-8 bytes", async (t) => {
 	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
 });
 
+test("bounds distinct recovery warnings without crowding out the index", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const damaged = Array.from({ length: 1200 }, (_, i) => `UNKNOWN_MACRO_${i}(One)`).join("\n");
+	await writeFile(join(host.directory, "many-warnings.cpp"), `#include "Recovery.generated.h"\n${damaged}\nint keep();\n`);
+	const result = await host.index("many-warnings.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.equal(Buffer.byteLength(output) <= 32768, true);
+	assert.equal(output.split("\n").length <= 1000, true);
+	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
+	assert.match(output, /C\+\+ omitted uncertain construct \[1201\]/);
+	assert.match(output, /\d+ more (?:recovery|omission) warnings omitted/);
+	assert.match(output, /Functions\n  int keep\(\); \[1202\]/);
+	assert.doesNotMatch(output, /\[index truncated\]/);
+});
+
+test("reserves index space when warnings and a large index both exceed the budget", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const damaged = Array.from({ length: 1200 }, (_, i) => `UNKNOWN_MACRO_${i}(One)`).join("\n");
+	const safe = Array.from({ length: 900 }, (_, i) => `int ${"x".repeat(80)}_${i}();`).join("\n");
+	await writeFile(join(host.directory, "large-index-and-warnings.cpp"), `#include "Recovery.generated.h"\n${damaged}\n${safe}\n`);
+	const result = await host.index("large-index-and-warnings.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.equal(Buffer.byteLength(output) <= 32768, true);
+	assert.equal(output.split("\n").length <= 1000, true);
+	assert.match(output, /^Tree-sitter warnings/);
+	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
+	assert.match(output, /\d+ more recovery warnings omitted/);
+	assert.match(output, /Functions\n  int x+/);
+	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
+});
+
+test("omits only damaged nested Unreal declarations and retains safe neighbors", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "nested-recovery.cpp"), `#include "Recovery.generated.h"
+class AOuter {
+	class AInner {
+		UNKNOWN_MACRO(One)
+		int InnerNeighbor;
+		int InnerAfter;
+	};
+	int OuterAfter;
+};
+int after();
+`);
+	const result = await host.index("nested-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
+	assert.match(output, /class AOuter \[2-9\]/);
+	assert.match(output, /class AInner \[3-7\]/);
+	assert.match(output, /int InnerNeighbor; \[5\]/);
+	assert.match(output, /int InnerAfter; \[6\]/);
+	assert.match(output, /int OuterAfter; \[8\]/);
+	assert.match(output, /int after\(\); \[10\]/);
+	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
+});
+
+test("omits an ambiguously recovered Unreal enum and retains its safe neighbor", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "enum-recovery.cpp"), `#include "Recovery.generated.h"
+UENUM()
+enum class EThing : uint8
+{
+	One,
+	UNKNOWN_MACRO(One)
+	Two,
+	Three
+};
+int after();
+`);
+	const result = await host.index("enum-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[3(?:-\d+)?\]/);
+	assert.match(output, /int after\(\); \[10\]/);
+	assert.doesNotMatch(output, /EThing|UNKNOWN_MACRO|^\s+(?:One|Two|Three) \[/m);
+});
+
+test("omits damaged inline bodies and exported classes without losing safe neighbors", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const fixtures = [
+		{
+			path: "inline-recovery.cpp",
+			source: `#include "Recovery.generated.h"
+class AThing {
+	void Bad() {
+		UNKNOWN_MACRO(One)
+	}
+	int Field;
+	void After() {}
+};
+int after();
+`,
+			damaged: /void Bad\(\)/,
+			safe: [/class AThing \[2-8\]/, /int Field; \[6\]/, /void After\(\) \[7\]/, /int after\(\); \[9\]/],
+			warning: /C\+\+ omitted uncertain construct \[3-5\]/,
+		},
+		{
+			path: "export-class-recovery.cpp",
+			source: `#include "Recovery.generated.h"
+class API UNKNOWN_MACRO(One) AThing {
+	int Field;
+};
+int after();
+`,
+			damaged: /AThing|void Bad/,
+			safe: [/int after\(\); \[5\]/],
+			warning: /C\+\+ omitted uncertain construct \[2-4\]/,
+		},
+	];
+	for (const fixture of fixtures) {
+		await writeFile(join(host.directory, fixture.path), fixture.source);
+		const result = await host.index(fixture.path);
+		assert.notEqual(result.isError, true);
+		const output = text(result);
+		assert.match(output, fixture.warning, fixture.path);
+		assert.doesNotMatch(output, fixture.damaged, fixture.path);
+		for (const safe of fixture.safe) assert.match(output, safe, fixture.path);
+		assert.doesNotMatch(output, /UNKNOWN_MACRO/, fixture.path);
+	}
+});
+
+test("omits a declaration attached to a preceding unknown annotation", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "annotation-recovery.cpp"), `#include "Recovery.generated.h"
+UCLASS()
+UNKNOWN_MACRO(One)
+class AThing {
+	int Field;
+};
+int after();
+`);
+	const result = await host.index("annotation-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[3\]/);
+	assert.doesNotMatch(output, /AThing|UNKNOWN_MACRO/);
+	assert.match(output, /int after\(\); \[7\]/);
+});
+
+test("omits declarations recovered after an uncertain template or export macro", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const fixtures = [
+		{
+			path: "template-recovery.cpp",
+			source: `#include "Recovery.generated.h"
+template <typename T>
+UNKNOWN_MACRO(One)
+T Bad(T Value) { return Value; }
+T After(T Value) { return Value; }
+`,
+			damaged: "T Bad(T Value)",
+			safe: "T After(T Value)",
+			warningLine: 3,
+		},
+		{
+			path: "export-recovery.cpp",
+			source: `#include "Recovery.generated.h"
+API UNKNOWN_MACRO(One) void Bad();
+void After();
+`,
+			damaged: "void Bad()",
+			safe: "void After()",
+			warningLine: 2,
+		},
+	];
+	for (const fixture of fixtures) {
+		await writeFile(join(host.directory, fixture.path), fixture.source);
+		const result = await host.index(fixture.path);
+		assert.notEqual(result.isError, true);
+		const output = text(result);
+		assert.match(output, new RegExp(`C\\+\\+ omitted uncertain construct \\[${fixture.warningLine}\\]`), fixture.path);
+		assert.match(output, new RegExp(`C\\+\\+ syntax recovery \\[${fixture.warningLine}\\]`), fixture.path);
+		assert.doesNotMatch(output, new RegExp(fixture.damaged.replace(/[()]/g, "\\$&")), fixture.path);
+		assert.match(output, new RegExp(fixture.safe.replace(/[()]/g, "\\$&")), fixture.path);
+		assert.doesNotMatch(output, /UNKNOWN_MACRO/, fixture.path);
+	}
+});
+
+test("retains a semicolon-separated neighbor after an unknown Unreal macro", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "separated-recovery.cpp"), `#include "Recovery.generated.h"
+UNKNOWN_MACRO(One); int Safe();
+int After();
+`);
+	const result = await host.index("separated-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
+	assert.match(output, /int Safe\(\); \[2\]/);
+	assert.match(output, /int After\(\); \[3\]/);
+	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
+});
+
+test("omits only the recovered declaration attached to an uncertain conditional macro", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "conditional-recovery.cpp"), `#include "Recovery.generated.h"
+class AThing {
+#if PLATFORM_WINDOWS
+	UNKNOWN_MACRO(One)
+	int Bad;
+	int Neighbor;
+#else
+	int Good;
+#endif
+	int After;
+};
+int after();
+`);
+	const result = await host.index("conditional-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
+	assert.match(output, /C\+\+ conditional branches not evaluated \[3-9\]/);
+	assert.doesNotMatch(output, /int Bad;/);
+	assert.match(output, /int Neighbor; \[6\]/);
+	assert.match(output, /int Good; \[8\]/);
+	assert.match(output, /int After; \[10\]/);
+	assert.match(output, /int after\(\); \[12\]/);
+	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
+});
+
 test("retains Unreal template, nested type, namespace, and inline method navigation", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
