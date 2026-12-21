@@ -598,9 +598,13 @@ function renderWithWarnings(output: string, warnings: string[]): string {
 }
 
 export function indexSource(source: string, language: Language): string {
+	// Header language detection stays in tool registration. Unreal detection is
+	// owned here so a strongly marked header selects C++ compatibility without
+	// requiring registration to scan and normalize the same source a second time.
+	let normalized = language === "rust" ? undefined : normalizeUnrealSource(source);
+	language = normalized ? "cpp" : language;
 	const definition = languages[language];
 	const parser = new Parser();
-	let normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
 	if (normalized) {
 		const recovered = parse(parser, definition.grammar, normalized.text);
 		const text = normalizeEmptyBraceDefaultArguments(normalized.text, recovered.rootNode);

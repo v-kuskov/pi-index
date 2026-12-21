@@ -6,12 +6,10 @@ import { extname, resolve } from "node:path";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { indexSource } from "./indexer.ts";
-import { normalizeUnrealSource } from "./unreal.ts";
 
 type IndexTool = ToolDefinition<ReturnType<typeof inputSchema>>;
 
 function headerLanguage(source: string): "c" | "cpp" {
-	if (normalizeUnrealSource(source) !== undefined) return "cpp";
 	const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (text) => text.replace(/[^\n]/g, " "));
 	return /(^|\n)\s*(?:template\s*<|namespace\s+[\w:]|class\s+\w|public\s*:|private\s*:|protected\s*:)/.test(code) ? "cpp" : "c";
 }
