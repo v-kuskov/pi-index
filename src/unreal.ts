@@ -461,9 +461,27 @@ function exportSpecifierPosition(candidate: Candidate, tokens: Token[], source: 
 	return false;
 }
 
-function macroDeclarationPosition(macro: MacroCandidate, tokens: Token[], pairs: BracePair[], source: string): boolean {
+function declarationExportPrefix(macro: MacroCandidate, tokens: Token[], source: string): Candidate | undefined {
 	const index = tokens.indexOf(macro.token);
-	if (index < 0 || !declarationStart(tokens, index, source)) return false;
+	const previous = tokens[index - 1];
+	if (!previous || previous.kind !== "code" || previous.text.length <= "_API".length || !previous.text.endsWith("_API")) {
+		return undefined;
+	}
+	if (!declarationStart(tokens, index - 1, source) || !/^[\t ]*$/.test(source.slice(previous.end, macro.start))) {
+		return undefined;
+	}
+	return { name: previous.text, start: previous.start, end: previous.end, token: previous };
+}
+
+function macroDeclarationPosition(
+	macro: MacroCandidate,
+	tokens: Token[],
+	pairs: BracePair[],
+	source: string,
+	declarationIndex = tokens.indexOf(macro.token),
+): boolean {
+	const index = tokens.indexOf(macro.token);
+	if (index < 0 || declarationIndex < 0 || !declarationStart(tokens, declarationIndex, source)) return false;
 	const pair = innermostPair(pairs, macro.start);
 	// Top-level and class-member macros are useful diagnostics. DECLARE_* forms
 	// also get an explicit warning in namespaces, which are not normalized here.
@@ -487,25 +505,29 @@ export function normalizeUnrealSource(source: string): UnrealNormalization | und
 		return candidate.token.kind === "code" && candidate.name.endsWith("_API") &&
 			exportSpecifierPosition(candidate, scanned.tokens, source);
 	});
-	const declarations: (UnrealDeclaration & { replacement: string })[] = [];
+	const declarations: (UnrealDeclaration & { replacement: string; macroStart: number })[] = [];
 	for (const macro of scanned.macros) {
 		const expected = DECLARATION_MACROS.get(macro.name);
+		const exportPrefix = declarationExportPrefix(macro, scanned.tokens, source);
+		const start = exportPrefix?.start ?? macro.start;
+		const declarationIndex = exportPrefix ? scanned.tokens.indexOf(exportPrefix.token) : scanned.tokens.indexOf(macro.token);
 		if (expected === undefined || !macro.balanced || macro.arguments.length !== expected ||
 			!/^[A-Za-z_][A-Za-z0-9_]*$/.test(macro.arguments[0]) ||
 			macro.arguments.some((argument) => argument.length === 0) ||
-			/[\r\n]/.test(source.slice(macro.start, macro.end)) ||
-			!macroDeclarationPosition(macro, scanned.tokens, pairs, source) ||
+			/[\r\n]/.test(source.slice(start, macro.end)) ||
+			!macroDeclarationPosition(macro, scanned.tokens, pairs, source, declarationIndex) ||
 			innermostPair(pairs, macro.start)?.namespaceBody === true) continue;
 		const terminator = /^[\t \r]*;/.exec(source.slice(macro.end));
 		if (!terminator) continue;
 		const end = macro.end + terminator[0].length;
 		const replacement = "int U;";
-		if (end - macro.start < replacement.length) continue;
+		if (end - start < replacement.length) continue;
 		declarations.push({
-			start: macro.start,
+			start,
 			end,
-			text: source.slice(macro.start, end),
-			replacement: replacement.padEnd(end - macro.start, " "),
+			macroStart: macro.start,
+			text: source.slice(start, end),
+			replacement: replacement.padEnd(end - start, " "),
 		});
 	}
 	const normalized: { start: number; end: number; replacement?: string }[] = [
@@ -528,7 +550,7 @@ export function normalizeUnrealSource(source: string): UnrealNormalization | und
 		start: macro.start,
 		end: macro.end,
 		verifiedAnnotation: [...verified].some((candidate) => candidate.start === macro.start && candidate.end === macro.end) ||
-			declarations.some((declaration) => declaration.start === macro.start),
+			declarations.some((declaration) => declaration.macroStart === macro.start),
 		declarationPosition: (macro.balanced || macro.bareDeclaration) &&
 			macroDeclarationPosition(macro, scanned.tokens, pairs, source),
 	}));

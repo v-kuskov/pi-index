@@ -424,6 +424,37 @@ Functions
 `);
 });
 
+test("indexes export-prefixed Unreal declaration macros without false function declarators", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "exported-declaration.h"), `#include "Thing.generated.h"
+TROPHYRC_API DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All);
+UCLASS()
+class TROPHYRC_API AThing : public AActor
+{
+	GENERATED_BODY()
+public:
+	void Run();
+};
+int after();
+`);
+	const result = await host.index("exported-declaration.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Macros
+  TROPHYRC_API DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All); [2]
+
+Types
+  class TROPHYRC_API AThing : public AActor [4-9]
+    void Run(); [8]
+
+Functions
+  int after(); [10]
+`);
+});
+
 test("warns about unsupported declaration macros without absorbing neighboring declarations", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
