@@ -309,6 +309,64 @@ int valid();
 	assert.doesNotMatch(text(result), /Unable to index|syntax error/);
 });
 
+test("preserves original source text and locations for Unicode and CRLF input", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const fixtures = [
+		{
+			path: "unicode.cpp",
+			source: "\uFEFF#include <vector>\r\n/* 😀 */ namespace demo {\r\nclass Café {\r\npublic:\r\n\tint naïve;\r\n\tconst char *label(const char *text = \"😀\") const { return text; }\r\n};\r\nint after();\r\n}\r\n",
+			expected: `Includes
+  #include <vector> [1]
+
+Namespaces
+  namespace demo [2-9]
+    class Café [3-7]
+      int naïve; [5]
+      const char *label(const char *text = "😀") const [6]
+    int after(); [8]
+`,
+		},
+		{
+			path: "unicode.c",
+			source: "\uFEFF#include <stdio.h>\r\n#define LABEL \"😀\"\r\n/* 😀 */ typedef struct Café {\r\n\tint naïve;\r\n} Café;\r\nint after(void);\r\n",
+			expected: `Includes
+  #include <stdio.h> [1]
+
+Macros
+  #define LABEL "😀" [2]
+
+Types
+  typedef struct Café Café; [3-5]
+    int naïve; [4]
+
+Functions
+  int after(void); [6]
+`,
+		},
+		{
+			path: "unicode.rs",
+			source: "\uFEFF/* 😀 */ pub const LABEL: &str = \"😀\";\r\npub struct Café {\r\n\tpub value: u32,\r\n}\r\npub fn after() -> u32 { 1 }\r\n",
+			expected: `Constants
+  pub const LABEL: &str = "😀"; [1]
+
+Types
+  pub struct Café [2-4]
+    pub value: u32 [3]
+
+Functions
+  pub fn after() -> u32 [5]
+`,
+		},
+	];
+	for (const fixture of fixtures) {
+		await writeFile(join(host.directory, fixture.path), fixture.source);
+		const result = await host.index(fixture.path);
+		assert.notEqual(result.isError, true);
+		assert.equal(text(result), fixture.expected, fixture.path);
+	}
+});
+
 test("indexes Rust imports and functions through the registered tool", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
