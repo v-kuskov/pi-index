@@ -35,9 +35,12 @@ A leading `@` is also accepted for consistency with Pi path conventions. The cur
 
 Supported extensions are:
 
-- C: `.c`, `.h` (`.h` is always treated as C)
+- C: `.c`
+- C or C++: `.h`, detected from the contents after excluding comments and literals; ambiguous headers default to C
 - C++: `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`
 - Rust: `.rs`
+
+Header detection is a heuristic, not a complete C/C++ parser.
 
 For example, indexing this C++ file:
 
@@ -71,7 +74,11 @@ Sections and declarations have deterministic ordering. Ranges are one-based and 
 
 Output is capped at **32 KiB (32,768 UTF-8 bytes) or 1,000 lines**, whichever is reached first. Truncated output ends with `... [index truncated] ...` within that cap.
 
-Unsupported extensions, file-read failures, parser or grammar initialization failures, and Tree-sitter syntax errors return a concise error result with `isError: true` and no partial index.
+When Tree-sitter recovers from syntax errors, the tool returns a best-effort partial index prefixed by `Tree-sitter warnings` with source locations. These warnings describe parser recovery, not compiler diagnostics; recovered regions may be incomplete or misparsed, so inspect the cited source rather than treating the partial index as complete.
+
+Source is indexed without preprocessing. Platform-specific or Unreal macros can therefore cause recovery warnings and limit extraction even when the project compiles successfully.
+
+Unsupported extensions, file-read failures, and parser or grammar initialization failures return a concise error result with `isError: true`.
 
 ## Development
 

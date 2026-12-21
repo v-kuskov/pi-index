@@ -294,10 +294,26 @@ const languages: Record<Language, LanguageDefinition> = {
 	rust: { grammar: Rust, label: "Rust", walk: rustEntries },
 };
 
+function syntaxWarnings(node: Parser.SyntaxNode, label: string): string[] {
+	if (!node.hasError) return [];
+	const warnings: string[] = [];
+	function visit(current: Parser.SyntaxNode): void {
+		if (current.type === "ERROR" || current.isMissing) {
+			warnings.push(`  ${label} syntax recovery ${range(current)}`);
+		}
+		for (const child of current.children) visit(child);
+	}
+	visit(node);
+	return warnings;
+}
+
 export function indexSource(source: string, language: Language): string {
 	const definition = languages[language];
 	const parser = new Parser();
 	const tree = parse(parser, definition.grammar, source);
-	if (tree.rootNode.hasError) throw new Error(`${definition.label} syntax error`);
-	return truncate(render(definition.walk(tree.rootNode.namedChildren)));
+	const output = render(definition.walk(tree.rootNode.namedChildren));
+	const warnings = syntaxWarnings(tree.rootNode, definition.label);
+	if (warnings.length === 0) return truncate(output);
+	const header = `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):\n${warnings.join("\n")}\n\n`;
+	return truncate(`${header}${output}`);
 }

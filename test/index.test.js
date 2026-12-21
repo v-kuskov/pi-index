@@ -253,6 +253,62 @@ class Point { public: int x; int get() const; };
 	assert.doesNotMatch(text(cpp), /#ifndef|#endif/);
 });
 
+test("detects C++ declarations in a header through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "counter.h"), `#pragma once
+class Counter {
+public:
+	int get() const;
+};
+`);
+	const result = await host.index("counter.h");
+	assert.notEqual(result.isError, true);
+	assert.match(text(result), /class Counter \[2-5\]/);
+	assert.match(text(result), /int get\(\) const; \[4\]/);
+	assert.doesNotMatch(text(result), /syntax|warning/i);
+});
+
+test("ignores C++ keywords in comments when detecting header language", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "documented.h"), `/*
+class Example is documented here.
+namespace Example is not declared.
+*/
+typedef unsigned long Size;
+`);
+	const result = await host.index("documented.h");
+	assert.notEqual(result.isError, true);
+	assert.match(text(result), /typedef unsigned long Size; \[5\]/);
+	assert.doesNotMatch(text(result), /Tree-sitter warnings/);
+});
+
+test("returns located warnings and a partial index for an Unreal header", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unreal.h"), `#pragma once
+#include "CoreMinimal.h"
+UCLASS()
+class TROPHYRC_API AVehiclePart : public AActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere)
+	TObjectPtr<USceneComponent> Root;
+	void RequestReset(const TOptional<FTransform>& Transform = {});
+};
+int valid();
+`);
+	const result = await host.index("unreal.h");
+	assert.notEqual(result.isError, true);
+	assert.match(text(result), /^Tree-sitter warnings \(index may be incomplete; not compiler diagnostics\):/);
+	assert.match(text(result), /C\+\+ syntax recovery \[\d+(?:-\d+)?\]/);
+	assert.match(text(result), /#include "CoreMinimal\.h" \[2\]/);
+	assert.match(text(result), /int valid\(\); \[12\]/);
+	assert.doesNotMatch(text(result), /Unable to index|syntax error/);
+});
+
 test("indexes Rust imports and functions through the registered tool", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -438,27 +494,33 @@ test("returns an empty index for empty and comment-only files", async (t) => {
 	assert.equal(text(await host.index("comments.rs")), "(empty index)");
 });
 
-test("reports C++ syntax errors without partial indexes", async (t) => {
+test("returns a partial C++ index with located Tree-sitter warnings", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "broken.cpp"), "int valid();\nclass Broken {\n");
 	const result = await host.index("broken.cpp");
-	assert.equal(result.isError, true);
-	assert.match(text(result), /C\+\+ syntax error/);
-	assert.doesNotMatch(text(result), /int valid|Types|Functions/);
+	assert.notEqual(result.isError, true);
+	assert.match(text(result), /^Tree-sitter warnings \(index may be incomplete; not compiler diagnostics\):\n  C\+\+ syntax recovery \[2\]/);
+	assert.match(text(result), /Functions\n  int valid\(\); \[1\]/);
+	assert.doesNotMatch(text(result), /C\+\+ syntax error/);
 });
 
-test("returns concise errors without partial indexes", async (t) => {
+test("recovers C and Rust indexes but preserves file and type errors", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
-	await writeFile(join(host.directory, "broken.c"), "int valid;\nint broken( {\n");
+	await writeFile(join(host.directory, "broken.c"), "int valid(void);\nint broken( {\n");
 	await writeFile(join(host.directory, "broken.rs"), "fn valid() {}\nfn broken( {\n");
 	await writeFile(join(host.directory, "notes.txt"), "int valid;\n");
+	for (const [path, label] of [["broken.c", "C"], ["broken.rs", "Rust"]]) {
+		const result = await host.index(path);
+		assert.notEqual(result.isError, true);
+		assert.match(text(result), new RegExp(`  ${label} syntax recovery \\[2\\]`));
+		assert.match(text(result), /valid/);
+		assert.doesNotMatch(text(result), new RegExp(`${label} syntax error`));
+	}
 	for (const [path, message] of [
 		["missing.c", /Unable to index missing\.c:/],
 		["notes.txt", /^Unsupported file type: notes\.txt$/],
-		["broken.c", /C syntax error/],
-		["broken.rs", /Rust syntax error/],
 	]) {
 		const result = await host.index(path);
 		assert.equal(result.isError, true);

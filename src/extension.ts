@@ -9,6 +9,11 @@ import { indexSource } from "./indexer.ts";
 
 type IndexTool = ToolDefinition<ReturnType<typeof inputSchema>>;
 
+function headerLanguage(source: string): "c" | "cpp" {
+	const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (text) => text.replace(/[^\n]/g, " "));
+	return /(^|\n)\s*(?:template\s*<|namespace\s+[\w:]|class\s+\w|public\s*:|private\s*:|protected\s*:)/.test(code) ? "cpp" : "c";
+}
+
 function inputSchema() {
 	return Type.Object({ path: Type.String({ description: "Source file to index" }) });
 }
@@ -28,7 +33,7 @@ export default function registerExtension(pi: ExtensionAPI): void {
 				}
 				const path = resolve(ctx.cwd, params.path.replace(/^@/, ""));
 				const source = await readFile(path, "utf8");
-				const language = extension === ".rs" ? "rust" : extension === ".c" || extension === ".h" ? "c" : "cpp";
+				const language = extension === ".rs" ? "rust" : extension === ".c" ? "c" : extension === ".h" ? headerLanguage(source) : "cpp";
 				const output = indexSource(source, language);
 				return { content: [{ type: "text", text: output }], details: undefined };
 			} catch (error) {
