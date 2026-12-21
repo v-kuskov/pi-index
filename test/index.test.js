@@ -529,11 +529,11 @@ int after();
   C++ omitted uncertain construct [6]
 
 Types
-  class AThing [2-9]
+  class AThing [2-8]
     int After; [7]
 
 Functions
-  int after(); [10]
+  int after(); [9]
 `);
 });
 

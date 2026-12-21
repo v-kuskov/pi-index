@@ -55,6 +55,7 @@ type MacroCandidate = {
 	end: number;
 	token: Token;
 	balanced: boolean;
+	bareDeclaration: boolean;
 };
 
 type BracePair = {
@@ -237,7 +238,7 @@ function scan(source: string): Scan {
 				if (end !== undefined) {
 					const kind = ANNOTATION_MACROS.has(name) ? "annotation" : "macro";
 					const token = push(name, index, end, kind);
-					const macro = { name, start: index, end, token, balanced: true };
+					const macro = { name, start: index, end, token, balanced: true, bareDeclaration: false };
 					macros.push(macro);
 					if (ANNOTATION_MACROS.has(name)) {
 						candidates.push({ name, start: index, end, token });
@@ -247,10 +248,16 @@ function scan(source: string): Scan {
 				}
 				if (ANNOTATION_MACROS.has(name) || isMacroName(name)) {
 					const token = push(name, index, nameEnd);
-					macros.push({ name, start: index, end: nameEnd, token, balanced: false });
+					macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: false });
 					index = nameEnd;
 					continue;
 				}
+			}
+			if (source[opening] === ";" && isMacroName(name)) {
+				const token = push(name, index, nameEnd, "macro");
+				macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: true });
+				index = nameEnd;
+				continue;
 			}
 			push(name, index, nameEnd);
 			index = nameEnd;
@@ -391,7 +398,8 @@ export function normalizeUnrealSource(source: string): UnrealNormalization | und
 		start: macro.start,
 		end: macro.end,
 		verifiedAnnotation: [...verified].some((candidate) => candidate.start === macro.start && candidate.end === macro.end),
-		declarationPosition: macro.balanced && macroDeclarationPosition(macro, scanned.tokens, pairs, source),
+		declarationPosition: (macro.balanced || macro.bareDeclaration) &&
+			macroDeclarationPosition(macro, scanned.tokens, pairs, source),
 	}));
 	return { text, macros };
 }
