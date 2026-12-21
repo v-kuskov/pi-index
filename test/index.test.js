@@ -289,8 +289,8 @@ test("continues backslash-newline comments without activating Unreal or C++ head
 	t.after(() => host.close());
 	for (const [name, newline] of [["continued-lf.h", "\n"], ["continued-crlf.h", "\r\n"]]) {
 		await writeFile(join(host.directory, name), [
-			"// UCLASS() and a continued comment \\",
-			'#include "Fake.generated.h"',
+			"// UCLASS(), class NotReally, and a continued comment \\",
+			'#include "Fake.generated.h" class AlsoNotReally {',
 			"typedef struct Foo { int Value; } Foo;",
 			"",
 		].join(newline));
@@ -301,6 +301,24 @@ test("continues backslash-newline comments without activating Unreal or C++ head
     int Value; [3]
 `, name);
 	}
+});
+
+test("keeps explicit C file language selection unchanged", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "explicit-c.c"), '#include "Thing.generated.h"\ntypedef struct Foo { int Value; } Foo;\nint get_foo(void);\n');
+	const result = await host.index("explicit-c.c");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  typedef struct Foo Foo; [2]
+    int Value; [2]
+
+Functions
+  int get_foo(void); [3]
+`);
 });
 
 test("indexes a representative Unreal reflected type with original signatures and locations", async (t) => {
@@ -564,6 +582,34 @@ Types
 Functions
   MY_API Function(); [2]
   int after(); [2]
+`);
+});
+
+test("preserves exported constructors and ordinary uppercase calls in Unreal navigation", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "exported-constructor.h"), `#include "Thing.generated.h"
+class URL {
+public:
+	TROPHYRC_API URL();
+	int Get() { return FOO(); }
+	int Value;
+};
+int After();
+`);
+	const result = await host.index("exported-constructor.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class URL [2-7]
+    TROPHYRC_API URL(); [4]
+    int Get() [5]
+    int Value; [6]
+
+Functions
+  int After(); [8]
 `);
 });
 
@@ -1419,6 +1465,27 @@ int after();
 	assert.match(output, /C\+\+ omitted uncertain construct \[3(?:-\d+)?\]/);
 	assert.match(output, /int after\(\); \[10\]/);
 	assert.doesNotMatch(output, /EThing|UNKNOWN_MACRO|^\s+(?:One|Two|Three) \[/m);
+});
+
+test("retains clean navigation signatures around unknown macros in inline bodies", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "body-macro.cpp"), `#include "Recovery.generated.h"
+class AThing {
+public:
+	void Run() { UNKNOWN_MACRO(One); }
+	int Value;
+};
+int After();
+`);
+	const result = await host.index("body-macro.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /class AThing \[2-6\]/);
+	assert.match(output, /void Run\(\) \[4\]/);
+	assert.match(output, /int Value; \[5\]/);
+	assert.match(output, /int After\(\); \[7\]/);
+	assert.doesNotMatch(output, /omitted uncertain construct \[4/);
 });
 
 test("omits damaged inline bodies and exported classes without losing safe neighbors", async (t) => {

@@ -49,7 +49,7 @@ function nodeContainsRange(node: Parser.SyntaxNode, start: number, end: number):
 }
 
 function uncertainMacroAt(macros: UnrealMacro[], node: Parser.SyntaxNode): UnrealMacro | undefined {
-	return macros.find((macro) => !macro.verifiedAnnotation && nodeContainsRange(node, macro.start, macro.end));
+	return macros.find((macro) => macro.declarationPosition && !macro.verifiedAnnotation && nodeContainsRange(node, macro.start, macro.end));
 }
 
 const CPP_DECLARATION_NODES = new Set([
@@ -598,12 +598,8 @@ function renderWithWarnings(output: string, warnings: string[]): string {
 }
 
 export function indexSource(source: string, language: Language): string {
-	// Header language detection stays in tool registration. Unreal detection is
-	// owned here so a strongly marked header selects C++ compatibility without
-	// requiring registration to scan and normalize the same source a second time.
-	let normalized = language === "rust" ? undefined : normalizeUnrealSource(source);
-	language = normalized ? "cpp" : language;
 	const definition = languages[language];
+	let normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
 	const parser = new Parser();
 	if (normalized) {
 		const recovered = parse(parser, definition.grammar, normalized.text);
