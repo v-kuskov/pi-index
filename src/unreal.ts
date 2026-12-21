@@ -21,6 +21,23 @@ const GENERATED_BODY_MACROS = new Set([
 	"GENERATED_UINTERFACE_BODY",
 ]);
 const MEMBER_ANNOTATION_MACROS = new Set(["UFUNCTION", "UPROPERTY"]);
+const DECLARATION_MACROS = new Map<string, number>([
+	["DECLARE_DELEGATE", 1],
+	["DECLARE_DELEGATE_OneParam", 2],
+	["DECLARE_DELEGATE_TwoParams", 3],
+	["DECLARE_DELEGATE_RetVal", 2],
+	["DECLARE_DELEGATE_RetVal_OneParam", 3],
+	["DECLARE_MULTICAST_DELEGATE", 1],
+	["DECLARE_MULTICAST_DELEGATE_OneParam", 2],
+	["DECLARE_DYNAMIC_DELEGATE", 1],
+	["DECLARE_DYNAMIC_DELEGATE_OneParam", 2],
+	["DECLARE_DYNAMIC_MULTICAST_DELEGATE", 1],
+	["DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam", 2],
+	["DECLARE_EVENT", 1],
+	["DECLARE_EVENT_OneParam", 2],
+	["DECLARE_LOG_CATEGORY_EXTERN", 3],
+	["DECLARE_LOG_CATEGORY_CLASS", 3],
+]);
 
 export type UnrealMacro = {
 	name: string;
@@ -30,9 +47,17 @@ export type UnrealMacro = {
 	declarationPosition: boolean;
 };
 
+export type UnrealDeclaration = {
+	start: number;
+	end: number;
+	text: string;
+};
+
 export type UnrealNormalization = {
 	text: string;
 	macros: UnrealMacro[];
+	exportRanges: { start: number; end: number }[];
+	declarations: UnrealDeclaration[];
 };
 
 type Token = {
@@ -56,12 +81,14 @@ type MacroCandidate = {
 	token: Token;
 	balanced: boolean;
 	bareDeclaration: boolean;
+	arguments: string[];
 };
 
 type BracePair = {
 	open: Token;
 	close: Token | undefined;
 	classBody: boolean;
+	namespaceBody: boolean;
 };
 
 type Scan = {
@@ -193,6 +220,33 @@ function generatedIncludeAt(source: string, start: number): boolean {
 	return source.slice(index + 1, end).endsWith(".generated.h");
 }
 
+function declarationMacroArguments(source: string): string[] {
+	const args: string[] = [];
+	let start = 0;
+	let index = 0;
+	const stack: string[] = [];
+	while (index < source.length) {
+		const lexicalEnd = skippedLexicalEnd(source, index);
+		if (lexicalEnd !== undefined) {
+			index = lexicalEnd;
+			continue;
+		}
+		const char = source[index];
+		if (char === "(" || char === "[" || char === "{") stack.push(char);
+		else if (char === ")" || char === "]" || char === "}") {
+			const expected = char === ")" ? "(" : char === "]" ? "[" : "{";
+			if (stack.pop() !== expected) return [];
+		} else if (char === "," && stack.length === 0) {
+			args.push(source.slice(start, index).trim());
+			start = index + 1;
+		}
+		index++;
+	}
+	if (stack.length > 0) return [];
+	args.push(source.slice(start).trim());
+	return args;
+}
+
 function scan(source: string): Scan {
 	const tokens: Token[] = [];
 	const candidates: Candidate[] = [];
@@ -233,12 +287,14 @@ function scan(source: string): Scan {
 			const name = match?.[0] ?? char;
 			const nameEnd = index + name.length;
 			const opening = skipSpaceAndComments(source, nameEnd);
-			if (source[opening] === "(" && (ANNOTATION_MACROS.has(name) || isMacroName(name))) {
+			const declarationMacro = name.startsWith("DECLARE_");
+			if (source[opening] === "(" && (ANNOTATION_MACROS.has(name) || isMacroName(name) || declarationMacro)) {
 				const end = balancedInvocationEnd(source, opening);
 				if (end !== undefined) {
 					const kind = ANNOTATION_MACROS.has(name) ? "annotation" : "macro";
 					const token = push(name, index, end, kind);
-					const macro = { name, start: index, end, token, balanced: true, bareDeclaration: false };
+					const args = declarationMacro ? declarationMacroArguments(source.slice(opening + 1, end - 1)) : [];
+					const macro = { name, start: index, end, token, balanced: true, bareDeclaration: false, arguments: args };
 					macros.push(macro);
 					if (ANNOTATION_MACROS.has(name)) {
 						candidates.push({ name, start: index, end, token });
@@ -246,20 +302,23 @@ function scan(source: string): Scan {
 					index = end;
 					continue;
 				}
-				if (ANNOTATION_MACROS.has(name) || isMacroName(name)) {
+				if (ANNOTATION_MACROS.has(name) || isMacroName(name) || declarationMacro) {
 					const token = push(name, index, nameEnd);
-					macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: false });
+					macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: false, arguments: [] });
 					index = nameEnd;
 					continue;
 				}
 			}
 			if (source[opening] === ";" && isMacroName(name)) {
 				const token = push(name, index, nameEnd, "macro");
-				macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: true });
+				macros.push({ name, start: index, end: nameEnd, token, balanced: false, bareDeclaration: true, arguments: [] });
 				index = nameEnd;
 				continue;
 			}
-			push(name, index, nameEnd);
+			const token = push(name, index, nameEnd);
+			if (name.endsWith("_API") && name.length > "_API".length) {
+				candidates.push({ name, start: index, end: nameEnd, token });
+			}
 			index = nameEnd;
 			continue;
 		}
@@ -308,7 +367,25 @@ function classOpenings(tokens: Token[], source: string): Set<Token> {
 	return openings;
 }
 
-function bracePairs(tokens: Token[], openings: Set<Token>): BracePair[] {
+function namespaceOpenings(tokens: Token[], source: string): Set<Token> {
+	const openings = new Set<Token>();
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (token.text !== "namespace" || !declarationStart(tokens, index, source)) continue;
+		for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+			const current = tokens[cursor];
+			if (current.kind === "literal") break;
+			if (current.text === "{") {
+				openings.add(current);
+				break;
+			}
+			if ([";", "}", ")", "="].includes(current.text)) break;
+		}
+	}
+	return openings;
+}
+
+function bracePairs(tokens: Token[], openings: Set<Token>, namespaces: Set<Token>): BracePair[] {
 	const stack: Token[] = [];
 	const pairs: BracePair[] = [];
 	for (const token of tokens) {
@@ -316,11 +393,11 @@ function bracePairs(tokens: Token[], openings: Set<Token>): BracePair[] {
 			stack.push(token);
 		} else if (token.text === "}" && stack.length > 0) {
 			const open = stack.pop()!;
-			pairs.push({ open, close: token, classBody: openings.has(open) });
+			pairs.push({ open, close: token, classBody: openings.has(open), namespaceBody: namespaces.has(open) });
 		}
 	}
 	for (const open of stack) {
-		pairs.push({ open, close: undefined, classBody: openings.has(open) });
+		pairs.push({ open, close: undefined, classBody: openings.has(open), namespaceBody: namespaces.has(open) });
 	}
 	return pairs;
 }
@@ -360,19 +437,42 @@ function verifiedCandidate(candidate: Candidate, tokens: Token[], pairs: BracePa
 	return false;
 }
 
+function exportSpecifierPosition(candidate: Candidate, tokens: Token[], source: string): boolean {
+	const index = tokens.indexOf(candidate.token);
+	const previous = tokens[index - 1];
+	const next = tokens[index + 1];
+	if (!next || next.kind !== "code" || !/^[A-Za-z_]/.test(next.text)) return false;
+	if (previous?.text === "class" || previous?.text === "struct") {
+		return tokens[index - 2]?.text !== "enum" && !/[\r\n]/.test(source.slice(previous.end, next.start));
+	}
+	if (!declarationStart(tokens, index, source)) return false;
+	// Function exports precede a return type. Requiring a same-line parameter
+	// list is declarator evidence; uppercase field types are not erased.
+	for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+		const current = tokens[cursor];
+		if (current.kind === "literal" || current.kind === "annotation" || current.kind === "macro") break;
+		if (current.text === "(") {
+			return tokens[cursor + 1]?.text !== "*" && !/[\r\n]/.test(source.slice(candidate.start, current.start));
+		}
+		if ([";", "{", "}", "=", ","].includes(current.text)) return false;
+	}
+	return false;
+}
+
 function macroDeclarationPosition(macro: MacroCandidate, tokens: Token[], pairs: BracePair[], source: string): boolean {
 	const index = tokens.indexOf(macro.token);
 	if (index < 0 || !declarationStart(tokens, index, source)) return false;
 	const pair = innermostPair(pairs, macro.start);
-	// Top-level and class-member macros are useful diagnostics. Macros inside
-	// function/initializer bodies are not declaration obstacles for this pass.
-	return pair === undefined || pair.classBody;
+	// Top-level and class-member macros are useful diagnostics. DECLARE_* forms
+	// also get an explicit warning in namespaces, which are not normalized here.
+	// Function/initializer bodies are not declaration obstacles for this pass.
+	return pair === undefined || pair.classBody || (pair.namespaceBody && macro.name.startsWith("DECLARE_"));
 }
 
 export function normalizeUnrealSource(source: string): UnrealNormalization | undefined {
 	const scanned = scan(source);
 	const openings = classOpenings(scanned.tokens, source);
-	const pairs = bracePairs(scanned.tokens, openings);
+	const pairs = bracePairs(scanned.tokens, openings, namespaceOpenings(scanned.tokens, source));
 	const verified = new Set<Candidate>();
 	for (const candidate of scanned.candidates) {
 		if (verifiedCandidate(candidate, scanned.tokens, pairs, source)) verified.add(candidate);
@@ -381,25 +481,59 @@ export function normalizeUnrealSource(source: string): UnrealNormalization | und
 		return REFLECTED_TYPE_MACROS.has(candidate.name) || GENERATED_BODY_MACROS.has(candidate.name);
 	});
 	if (!strongMarker) return undefined;
+	const exports = scanned.candidates.filter((candidate) => {
+		return candidate.token.kind === "code" && candidate.name.endsWith("_API") &&
+			exportSpecifierPosition(candidate, scanned.tokens, source);
+	});
+	const declarations: (UnrealDeclaration & { replacement: string })[] = [];
+	for (const macro of scanned.macros) {
+		const expected = DECLARATION_MACROS.get(macro.name);
+		if (expected === undefined || !macro.balanced || macro.arguments.length !== expected ||
+			!/^[A-Za-z_][A-Za-z0-9_]*$/.test(macro.arguments[0]) ||
+			macro.arguments.some((argument) => argument.length === 0) ||
+			/[\r\n]/.test(source.slice(macro.start, macro.end)) ||
+			!macroDeclarationPosition(macro, scanned.tokens, pairs, source) ||
+			innermostPair(pairs, macro.start)?.namespaceBody === true) continue;
+		const terminator = /^[\t \r]*;/.exec(source.slice(macro.end));
+		if (!terminator) continue;
+		const end = macro.end + terminator[0].length;
+		const replacement = "int U;";
+		if (end - macro.start < replacement.length) continue;
+		declarations.push({
+			start: macro.start,
+			end,
+			text: source.slice(macro.start, end),
+			replacement: replacement.padEnd(end - macro.start, " "),
+		});
+	}
+	const normalized: { start: number; end: number; replacement?: string }[] = [
+		...[...verified, ...exports].map((candidate) => ({ start: candidate.start, end: candidate.end })),
+		...declarations,
+	].sort((left, right) => left.start - right.start);
 	let text = "";
 	let offset = 0;
-	for (const candidate of scanned.candidates) {
-		if (!verified.has(candidate)) continue;
+	for (const candidate of normalized) {
 		text += source.slice(offset, candidate.start);
-		text += source.slice(candidate.start, candidate.end).replace(/[^\r\n]/g, " ");
+		text += candidate.replacement ?? source.slice(candidate.start, candidate.end).replace(/[^\r\n]/g, " ");
 		offset = candidate.end;
 	}
 	text += source.slice(offset);
 	if (text.length !== source.length || text.replace(/[^\r\n]/g, "") !== source.replace(/[^\r\n]/g, "")) {
-		throw new Error("Unreal annotation normalization changed source coordinates");
+		throw new Error("Unreal normalization changed source coordinates");
 	}
 	const macros = scanned.macros.map((macro) => ({
 		name: macro.name,
 		start: macro.start,
 		end: macro.end,
-		verifiedAnnotation: [...verified].some((candidate) => candidate.start === macro.start && candidate.end === macro.end),
+		verifiedAnnotation: [...verified].some((candidate) => candidate.start === macro.start && candidate.end === macro.end) ||
+			declarations.some((declaration) => declaration.start === macro.start),
 		declarationPosition: (macro.balanced || macro.bareDeclaration) &&
 			macroDeclarationPosition(macro, scanned.tokens, pairs, source),
 	}));
-	return { text, macros };
+	return {
+		text,
+		macros,
+		exportRanges: exports.map((candidate) => ({ start: candidate.start, end: candidate.end })),
+		declarations: declarations.map(({ start, end, text }) => ({ start, end, text })),
+	};
 }

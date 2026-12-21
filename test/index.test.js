@@ -320,6 +320,174 @@ Functions
 `);
 });
 
+test("indexes verified Unreal export specifiers without losing neighboring declarations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "exported.h"), `#include "Thing.generated.h"
+UCLASS()
+class TROPHYRC_API AThing : public AActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere)
+	float Value;
+};
+int after();
+`);
+	const result = await host.index("exported.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class TROPHYRC_API AThing : public AActor [3-9]
+    float Value; [8]
+
+Functions
+  int after(); [10]
+`);
+});
+
+test("indexes exported Unreal free functions and methods with original signatures", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "exported-functions.h"), `#include "Thing.generated.h"
+TROPHYRC_API int Before();
+UCLASS()
+class TROPHYRC_API AThing
+{
+	GENERATED_BODY()
+public:
+	TROPHYRC_API void Run();
+	TROPHYRC_API int After() const;
+};
+TROPHYRC_API int Last();
+`);
+	const result = await host.index("exported-functions.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class TROPHYRC_API AThing [4-10]
+    TROPHYRC_API void Run(); [8]
+    TROPHYRC_API int After() const; [9]
+
+Functions
+  TROPHYRC_API int Before(); [2]
+  TROPHYRC_API int Last(); [11]
+`);
+});
+
+test("does not treat parenthesized initializers as exported function declarators", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "export-initializer.h"), `#include "Thing.generated.h"
+TROPHYRC_API int Value = Make();
+TROPHYRC_API int Function();
+int After();
+`);
+	const result = await host.index("export-initializer.h");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /omitted uncertain construct \[2\]/);
+	assert.match(output, /TROPHYRC_API int Function\(\); \[3\]/);
+	assert.match(output, /int After\(\); \[4\]/);
+	assert.doesNotMatch(output, /TROPHYRC_API int Value/);
+});
+
+test("indexes allowlisted Unreal declaration macros from their original source", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "declarations.h"), `#include "Thing.generated.h"
+DECLARE_DELEGATE(FSimple);
+DECLARE_DELEGATE_OneParam(FOne, int32);
+DECLARE_MULTICAST_DELEGATE(FMulti);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32);
+DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All);
+int After();
+`);
+	const result = await host.index("declarations.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Macros
+  DECLARE_DELEGATE(FSimple); [2]
+  DECLARE_DELEGATE_OneParam(FOne, int32); [3]
+  DECLARE_MULTICAST_DELEGATE(FMulti); [4]
+  DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32); [5]
+  DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All); [6]
+
+Functions
+  int After(); [7]
+`);
+});
+
+test("warns about unsupported declaration macros without absorbing neighboring declarations", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "unsupported-declaration.h"), `#include "Thing.generated.h"
+DECLARE_DELEGATE_ThreeParams(FUnsupported, int32, float, bool);
+int Before();
+DECLARE_DELEGATE(FMissingSemicolon)
+int After();
+`);
+	const result = await host.index("unsupported-declaration.h");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /omitted uncertain construct \[2\]/);
+	assert.match(output, /omitted uncertain construct \[4(?:-\d+)?\]/);
+	assert.match(output, /int Before\(\); \[3\]/);
+	assert.match(output, /int After\(\); \[5\]/);
+	assert.doesNotMatch(output, /FUnsupported|FMissingSemicolon/);
+});
+
+test("warns about declaration macros in unsupported namespace contexts without absorbing neighbors", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "namespace-declaration.h"), `#include "Thing.generated.h"
+namespace Demo {
+DECLARE_DELEGATE(FNested);
+int Before();
+}
+int After();
+`);
+	const result = await host.index("namespace-declaration.h");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /omitted uncertain construct \[3\]/);
+	assert.match(output, /namespace Demo \[2-5\]/);
+	assert.match(output, /int Before\(\); \[4\]/);
+	assert.match(output, /int After\(\); \[6\]/);
+	assert.doesNotMatch(output, /FNested/);
+});
+
+test("does not erase arbitrary uppercase identifiers in Unreal mode", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "uppercase.h"), `#include "Thing.generated.h"
+UCLASS()
+class AThing
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere)
+	UPPERCASE_TYPE Value;
+	NOT_AN_EXPORT Value2;
+};
+int after();
+`);
+	const result = await host.index("uppercase.h");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /class AThing \[3-10\]/);
+	assert.match(output, /UPPERCASE_TYPE Value; \[8\]/);
+	assert.match(output, /NOT_AN_EXPORT Value2; \[9\]/);
+	assert.match(output, /int after\(\); \[11\]/);
+	assert.doesNotMatch(output, /Tree-sitter warnings/);
+});
+
 test("handles balanced Unreal annotations and ignores macro-like lexical text", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());

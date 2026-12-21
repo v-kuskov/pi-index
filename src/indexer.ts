@@ -6,7 +6,7 @@ import C from "tree-sitter-c";
 import Cpp from "tree-sitter-cpp";
 import Rust from "tree-sitter-rust";
 import { normalizeUnrealSource } from "./unreal.ts";
-import type { UnrealMacro } from "./unreal.ts";
+import type { UnrealDeclaration, UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
 const MAX_LINES = 1000;
@@ -23,6 +23,7 @@ type Entry = {
 
 type UnrealContext = {
 	macros: UnrealMacro[];
+	declarations: UnrealDeclaration[];
 	omitted: Set<Parser.SyntaxNode>;
 };
 
@@ -106,18 +107,64 @@ function range(node: Parser.SyntaxNode): string {
 type SourceProjection = {
 	text(node: Parser.SyntaxNode): string;
 	range(node: Parser.SyntaxNode): string;
+	declarationText?(node: Parser.SyntaxNode): string | undefined;
+	exportedHeader?(node: Parser.SyntaxNode): string | undefined;
 };
 
 // The existing Node binding exposes JavaScript string coordinates. A future
 // parse-only representation must preserve those coordinates and line breaks.
-function createSourceProjection(source: string): SourceProjection {
+function createSourceProjection(source: string, exportRanges: { start: number; end: number }[] = []): SourceProjection {
+	const precedingExportStart = (node: Parser.SyntaxNode): number | undefined => {
+		let start = node.startIndex;
+		let found = false;
+		for (const range of exportRanges) {
+			if (range.end > start) continue;
+			const between = source.slice(range.end, start);
+			if (!/[\r\n]/.test(between) && /^[\t ]*$/.test(between)) {
+				start = range.start;
+				found = true;
+			}
+		}
+		return found ? start : undefined;
+	};
+	const headerExportStart = (node: Parser.SyntaxNode): number | undefined => {
+		const body = node.childForFieldName("body");
+		const limit = body?.startIndex ?? node.endIndex;
+		let start = node.startIndex;
+		let found = false;
+		for (const range of exportRanges) {
+			if (range.start >= node.startIndex && range.end <= limit) {
+				start = Math.min(start, range.start);
+				found = true;
+			} else if (range.end <= start) {
+				const between = source.slice(range.end, start);
+				if (!/[\r\n]/.test(between) && /^[\t ]*$/.test(between)) {
+					start = range.start;
+					found = true;
+				}
+			}
+		}
+		return found ? start : undefined;
+	};
 	return {
 		text: (node) => source.slice(node.startIndex, node.endIndex),
 		range,
+		declarationText: exportRanges.length === 0 ? undefined : (node) => {
+			const start = precedingExportStart(node);
+			return start === undefined ? undefined : source.slice(start, node.endIndex);
+		},
+		exportedHeader: exportRanges.length === 0 ? undefined : (node) => {
+			const start = headerExportStart(node);
+			if (start === undefined) return undefined;
+			const body = node.childForFieldName("body");
+			return clean(source.slice(start, body?.startIndex ?? node.endIndex));
+		},
 	};
 }
 
 function header(node: Parser.SyntaxNode, projection: SourceProjection): string {
+	const exported = projection.exportedHeader?.(node);
+	if (exported !== undefined) return exported;
 	const body = node.childForFieldName("body");
 	return clean(node.children
 		.filter((child) => child.type !== "{" && (!body || child.endIndex <= body.startIndex))
@@ -283,6 +330,10 @@ function cEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection): Ent
 
 function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, unreal?: UnrealContext): Entry | undefined {
 	if (omitUnrealDeclaration(node, unreal)) return undefined;
+	const declaration = unreal?.declarations.find((candidate) => candidate.start === node.startIndex);
+	if (declaration && (node.type === "declaration" || node.type === "field_declaration")) {
+		return { section: "Macros", text: clean(declaration.text), range: projection.range(node) };
+	}
 	if (node.type === "template_declaration") {
 		const parameters = node.childForFieldName("parameters");
 		const declared = node.namedChildren.find((child) => child !== parameters);
@@ -299,7 +350,11 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 		return { section: "Functions", text: header(node, projection), range: projection.range(node) };
 	}
 	if (node.type === "declaration" && isFunctionDeclarator(node.childForFieldName("declarator"))) {
-		return { section: "Functions", text: clean(projection.text(node)), range: projection.range(node) };
+		return {
+			section: "Functions",
+			text: clean(projection.declarationText?.(node) ?? projection.text(node)),
+			range: projection.range(node),
+		};
 	}
 	if (node.type === "namespace_definition") {
 		const body = node.childForFieldName("body");
@@ -320,7 +375,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 		}
 		return {
 			section: isFunctionDeclarator(node.childForFieldName("declarator")) ? "Functions" : "Types",
-			text: clean(projection.text(node)),
+			text: clean(projection.declarationText?.(node) ?? projection.text(node)),
 			range: projection.range(node),
 		};
 	}
@@ -403,9 +458,9 @@ export function indexSource(source: string, language: Language): string {
 	const parser = new Parser();
 	const normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
 	const tree = parse(parser, definition.grammar, normalized?.text ?? source);
-	const projection = createSourceProjection(source);
+	const projection = createSourceProjection(source, normalized?.exportRanges);
 	const unreal: UnrealContext | undefined = normalized
-		? { macros: normalized.macros, omitted: new Set() }
+		? { macros: normalized.macros, declarations: normalized.declarations, omitted: new Set() }
 		: undefined;
 	const output = render(definition.walk(tree.rootNode.namedChildren, projection, unreal));
 	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal?.omitted);
