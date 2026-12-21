@@ -10,10 +10,6 @@ import type { UnrealDeclaration, UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
 const MAX_LINES = 1000;
-const MAX_WARNINGS = 100;
-const WARNING_BYTE_BUDGET = 8192;
-const MIN_INDEX_BYTES = 1024;
-const WARNING_SUMMARY = "  ... more recovery warnings omitted ...";
 const OMISSION = "... [index truncated] ...";
 
 type Language = "c" | "cpp" | "rust";
@@ -29,12 +25,10 @@ type UnrealContext = {
 	macros: UnrealMacro[];
 	declarations: UnrealDeclaration[];
 	omitted: Set<Parser.SyntaxNode>;
-	conditionals: Parser.SyntaxNode[];
 };
 
 type LanguageDefinition = {
 	grammar: unknown;
-	label: string;
 	walk: (nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext) => Entry[];
 };
 
@@ -395,7 +389,6 @@ function cppDeclarations(
 	let previousOmitted: boolean = false;
 	for (const node of nodes) {
 		if (CPP_CONDITIONAL_NODES.has(node.type) && (topLevel || unreal)) {
-			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal?.conditionals.push(node);
 			entries.push(...cppDeclarations(node.namedChildren, projection, unreal, topLevel));
 			previous = undefined;
 			previousOmitted = false;
@@ -525,32 +518,10 @@ function cppEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection, un
 }
 
 const languages: Record<Language, LanguageDefinition> = {
-	c: { grammar: C, label: "C", walk: cEntries },
-	cpp: { grammar: Cpp, label: "C++", walk: cppEntries },
-	rust: { grammar: Rust, label: "Rust", walk: rustEntries },
+	c: { grammar: C, walk: cEntries },
+	cpp: { grammar: Cpp, walk: cppEntries },
+	rust: { grammar: Rust, walk: rustEntries },
 };
-
-function syntaxWarnings(
-	node: Parser.SyntaxNode,
-	label: string,
-	projection: SourceProjection,
-	unreal?: UnrealContext,
-): string[] {
-	const warnings: string[] = [];
-	function visit(current: Parser.SyntaxNode): void {
-		if (unreal?.omitted.has(current)) {
-			if (current.hasError) warnings.push(`  ${label} syntax recovery ${projection.range(current)}`);
-			warnings.push(`  ${label} omitted uncertain construct ${projection.range(current)}`);
-			return;
-		}
-		if (current.type === "ERROR" || current.isMissing) {
-			warnings.push(`  ${label} syntax recovery ${projection.range(current)}`);
-		}
-		for (const child of current.children) visit(child);
-	}
-	visit(node);
-	return warnings;
-}
 
 function truncateLines(output: string, maxLines: number, maxBytes: number, marker: string): string {
 	let lines = output.split("\n");
@@ -562,39 +533,6 @@ function truncateLines(output: string, maxLines: number, maxBytes: number, marke
 
 function truncate(output: string): string {
 	return truncateLines(output, MAX_LINES, MAX_BYTES, OMISSION);
-}
-
-function fitWarnings(lines: string[], maxLines: number, maxBytes: number): string {
-	const complete = `${lines.join("\n")}\n`;
-	if (lines.length < maxLines && Buffer.byteLength(complete) <= maxBytes) return complete;
-	// Keep both ends of the source visible; the count accounts for every hidden
-	// warning instead of deduplicating damaged declarations.
-	let first = Math.min(lines.length, Math.ceil((maxLines - 1) / 2));
-	let last = Math.min(lines.length - first, Math.floor((maxLines - 1) / 2));
-	while (first + last > 0) {
-		const kept = [...lines.slice(0, first), ...lines.slice(lines.length - last)];
-		const hidden = lines.length - kept.length;
-		const candidate = [...kept, `  ... ${hidden} more recovery warnings omitted ...`].join("\n") + "\n";
-		if (Buffer.byteLength(candidate) <= maxBytes) return candidate;
-		if (first >= last && first > 0) first--;
-		else if (last > 0) last--;
-	}
-	return Buffer.byteLength(WARNING_SUMMARY) + 1 <= maxBytes ? `${WARNING_SUMMARY}\n` : "";
-}
-
-function renderWithWarnings(output: string, warnings: string[]): string {
-	if (warnings.length === 0) return truncate(output);
-	const header = "Tree-sitter warnings (index may be incomplete; not compiler diagnostics):\n";
-	const warningBytes = Math.min(
-		WARNING_BYTE_BUDGET,
-		Math.max(Buffer.byteLength(WARNING_SUMMARY) + 1, MAX_BYTES - MIN_INDEX_BYTES - Buffer.byteLength(header) - 2),
-	);
-	const bounded = fitWarnings(warnings, MAX_WARNINGS + 1, warningBytes);
-	const prefix = `${header}${bounded}\n`;
-	const indexBytes = Math.max(MIN_INDEX_BYTES, MAX_BYTES - Buffer.byteLength(prefix));
-	const indexLines = Math.max(2, MAX_LINES - prefix.split("\n").length + 1);
-	const index = truncateLines(output, indexLines, indexBytes, OMISSION);
-	return truncate(`${prefix}${index}`);
 }
 
 export function indexSource(source: string, language: Language): string {
@@ -613,15 +551,8 @@ export function indexSource(source: string, language: Language): string {
 			macros: normalized.macros,
 			declarations: normalized.declarations,
 			omitted: new Set(),
-			conditionals: [],
 		}
 		: undefined;
 	const output = render(definition.walk(tree.rootNode.namedChildren, projection, unreal));
-	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal);
-	if (unreal) {
-		for (const node of unreal.conditionals) {
-			warnings.push(`  C++ conditional branches not evaluated ${projection.range(node)}`);
-		}
-	}
-	return renderWithWarnings(output, warnings);
+	return truncate(output);
 }

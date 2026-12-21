@@ -36,6 +36,10 @@ function text(result) {
 	return result.content[0].text;
 }
 
+function assertNoParserDiagnostics(output) {
+	assert.doesNotMatch(output, /Tree-sitter warnings|syntax recovery|omitted uncertain construct|conditional branches not evaluated/);
+}
+
 test("registers one read-only index tool with one path argument", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -427,7 +431,7 @@ int After();
 	const result = await host.index("export-initializer.h");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /omitted uncertain construct \[2\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /TROPHYRC_API int Function\(\); \[3\]/);
 	assert.match(output, /int After\(\); \[4\]/);
 	assert.doesNotMatch(output, /TROPHYRC_API int Value/);
@@ -518,7 +522,7 @@ Functions
 `);
 });
 
-test("warns about unsupported declaration macros without absorbing neighboring declarations", async (t) => {
+test("omits unsupported declaration macros without absorbing neighboring declarations", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "unsupported-declaration.h"), `#include "Thing.generated.h"
@@ -530,14 +534,13 @@ int After();
 	const result = await host.index("unsupported-declaration.h");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /omitted uncertain construct \[2\]/);
-	assert.match(output, /omitted uncertain construct \[4(?:-\d+)?\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /int Before\(\); \[3\]/);
 	assert.match(output, /int After\(\); \[5\]/);
 	assert.doesNotMatch(output, /FUnsupported|FMissingSemicolon/);
 });
 
-test("warns about declaration macros in unsupported namespace contexts without absorbing neighbors", async (t) => {
+test("omits declaration macros in unsupported namespace contexts without absorbing neighbors", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "namespace-declaration.h"), `#include "Thing.generated.h"
@@ -550,7 +553,7 @@ int After();
 	const result = await host.index("namespace-declaration.h");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /omitted uncertain construct \[3\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /namespace Demo \[2-5\]/);
 	assert.match(output, /int Before\(\); \[4\]/);
 	assert.match(output, /int After\(\); \[6\]/);
@@ -568,8 +571,8 @@ test("preserves constructor-like uppercase names and non-export API identifiers"
 	assert.match(constructorOutput, /class URL \[2\]/);
 	assert.match(constructorOutput, /URL\(\); \[2\]/);
 	assert.match(constructorOutput, /int Value; \[2\]/);
-	assert.match(constructorOutput, /C\+\+ omitted uncertain construct \[3\]/);
-	assert.doesNotMatch(constructorOutput, /omitted uncertain construct \[2\]|void Bad/);
+	assertNoParserDiagnostics(constructorOutput);
+	assert.doesNotMatch(constructorOutput, /void Bad/);
 	assert.match(constructorOutput, /int After\(\); \[4\]/);
 	const apiResult = await host.index("api-identifier.h");
 	assert.notEqual(apiResult.isError, true);
@@ -708,10 +711,7 @@ int after();
 `);
 	const result = await host.index("local-class.cpp");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ syntax recovery [3]
-
-Types
+	assert.equal(text(result), `Types
   class Plain [1-6]
     void Run() [2-5]
 
@@ -798,7 +798,7 @@ int after();
 	const result = await host.index("not-unreal.cpp");
 	assert.notEqual(result.isError, true);
 	assert.match(text(result), /class TROPHYRC_API Plain \[9-13\]/);
-	assert.match(text(result), /Tree-sitter warnings/);
+	assertNoParserDiagnostics(text(result));
 	assert.doesNotMatch(text(result), /^\s+int Value;/m);
 });
 
@@ -817,7 +817,7 @@ Functions
 `);
 });
 
-test("only blanks empty generated-body macros and warns about nonempty forms", async (t) => {
+test("handles empty generated-body macros and omits uncertain nonempty forms without parser diagnostics", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	const macros = [
@@ -838,13 +838,12 @@ test("only blanks empty generated-body macros and warns about nonempty forms", a
 			assert.match(output, /int Value; \[4\]/, name);
 			assert.match(output, /int After\(\); \[6\]/, name);
 			assert.doesNotMatch(output, /GENERATED_/, name);
-			if (args) assert.match(output, /C\+\+ omitted uncertain construct \[3\]/, name);
-			else assert.doesNotMatch(output, /Tree-sitter warnings/, name);
+			assertNoParserDiagnostics(output);
 		}
 	}
 });
 
-test("warns about unknown Unreal macros without guessing their declaration kind", async (t) => {
+test("returns navigation around unknown Unreal macros without parser diagnostics", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "unknown.cpp"), `UCLASS()
@@ -861,11 +860,7 @@ int after();
 `);
 	const result = await host.index("unknown.cpp");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ syntax recovery [6]
-  C++ omitted uncertain construct [6]
-
-Types
+	assert.equal(text(result), `Types
   class AThing [2-10]
     float Value; [7]
     void Run(); [9]
@@ -890,10 +885,7 @@ int after();
 `);
 	const result = await host.index("unknown-clean.cpp");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ omitted uncertain construct [6]
-
-Types
+	assert.equal(text(result), `Types
   class AThing [2-8]
     int After; [7]
 
@@ -902,7 +894,7 @@ Functions
 `);
 });
 
-test("warns about an unknown top-level Unreal macro and keeps safe neighbors", async (t) => {
+test("omits an unknown top-level Unreal macro and keeps safe neighbors", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "unknown-top-level.cpp"), `#include "Thing.generated.h"
@@ -912,11 +904,7 @@ int after();
 `);
 	const result = await host.index("unknown-top-level.cpp");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ syntax recovery [2]
-  C++ omitted uncertain construct [2]
-
-Includes
+	assert.equal(text(result), `Includes
   #include "Thing.generated.h" [1]
 
 Functions
@@ -925,7 +913,7 @@ Functions
 `);
 });
 
-test("warns about an unbalanced annotation without guessing recovered declarations", async (t) => {
+test("omits an unbalanced annotation without guessing recovered declarations", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "unbalanced.cpp"), `#include "Broken.generated.h"
@@ -943,7 +931,7 @@ int after();
 	const result = await host.index("unbalanced.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /omitted uncertain construct \[3(?:-\d+)?\]/i);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /#include "Broken\.generated\.h" \[1\]/);
 	assert.match(output, /int before\(\); \[2\]/);
 	assert.doesNotMatch(output, /^\s+(?:class ABroken|float Value|int after)/m);
@@ -970,7 +958,7 @@ Functions
 `);
 });
 
-test("returns located warnings and a partial index for an Unreal header", async (t) => {
+test("returns partial navigation for an Unreal header without parser diagnostics", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "unreal.h"), `#pragma once
@@ -988,8 +976,7 @@ int valid();
 `);
 	const result = await host.index("unreal.h");
 	assert.notEqual(result.isError, true);
-	assert.match(text(result), /^Tree-sitter warnings \(index may be incomplete; not compiler diagnostics\):/);
-	assert.match(text(result), /C\+\+ syntax recovery \[\d+(?:-\d+)?\]/);
+	assertNoParserDiagnostics(text(result));
 	assert.match(text(result), /#include "CoreMinimal\.h" \[2\]/);
 	assert.match(text(result), /int valid\(\); \[12\]/);
 	assert.doesNotMatch(text(result), /Unable to index|syntax error/);
@@ -1047,11 +1034,7 @@ int valid();
 `);
 	const result = await host.index("scoped-empty-brace.h");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ syntax recovery [10]
-  C++ omitted uncertain construct [10]
-
-Includes
+	assert.equal(text(result), `Includes
   #include "Thing.generated.h" [1]
 
 Types
@@ -1309,29 +1292,30 @@ test("returns an empty index for empty and comment-only files", async (t) => {
 	assert.equal(text(await host.index("comments.rs")), "(empty index)");
 });
 
-test("returns a partial C++ index with located Tree-sitter warnings", async (t) => {
+test("returns C++ navigation without parser syntax diagnostics", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "broken.cpp"), "int valid();\nclass Broken {\n");
 	const result = await host.index("broken.cpp");
 	assert.notEqual(result.isError, true);
-	assert.match(text(result), /^Tree-sitter warnings \(index may be incomplete; not compiler diagnostics\):\n  C\+\+ syntax recovery \[2\]/);
-	assert.match(text(result), /Functions\n  int valid\(\); \[1\]/);
-	assert.doesNotMatch(text(result), /C\+\+ syntax error/);
+	assert.equal(text(result), `Functions
+  int valid(); [1]
+`);
 });
 
-test("recovers C and Rust indexes but preserves file and type errors", async (t) => {
+test("returns C and Rust navigation without parser diagnostics and preserves file and type errors", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	await writeFile(join(host.directory, "broken.c"), "int valid(void);\nint broken( {\n");
 	await writeFile(join(host.directory, "broken.rs"), "fn valid() {}\nfn broken( {\n");
 	await writeFile(join(host.directory, "notes.txt"), "int valid;\n");
-	for (const [path, label] of [["broken.c", "C"], ["broken.rs", "Rust"]]) {
+	for (const path of ["broken.c", "broken.rs"]) {
 		const result = await host.index(path);
 		assert.notEqual(result.isError, true);
-		assert.match(text(result), new RegExp(`  ${label} syntax recovery \\[2\\]`));
-		assert.match(text(result), /valid/);
-		assert.doesNotMatch(text(result), new RegExp(`${label} syntax error`));
+		const output = text(result);
+		assertNoParserDiagnostics(output);
+		assert.match(output, /valid/);
+		assert.doesNotMatch(output, /syntax error/);
 	}
 	for (const [path, message] of [
 		["missing.c", /Unable to index missing\.c:/],
@@ -1383,38 +1367,37 @@ test("visibly truncates output within 32768 UTF-8 bytes", async (t) => {
 	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
 });
 
-test("bounds distinct recovery warnings without crowding out the index", async (t) => {
+test("omits repeated unsupported macros without crowding out navigation", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	const damaged = Array.from({ length: 1200 }, (_, i) => `UNKNOWN_MACRO_${i}(One)`).join("\n");
-	await writeFile(join(host.directory, "many-warnings.cpp"), `#include "Recovery.generated.h"\n${damaged}\nint keep();\n`);
-	const result = await host.index("many-warnings.cpp");
+	await writeFile(join(host.directory, "many-unsupported-macros.cpp"), `#include "Recovery.generated.h"\n${damaged}\nint keep();\n`);
+	const result = await host.index("many-unsupported-macros.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
 	assert.equal(Buffer.byteLength(output) <= 32768, true);
 	assert.equal(output.split("\n").length <= 1000, true);
-	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
-	assert.match(output, /C\+\+ omitted uncertain construct \[1201\]/);
-	assert.match(output, /\d+ more (?:recovery|omission) warnings omitted/);
+	assertNoParserDiagnostics(output);
+	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
+	assert.match(output, /#include "Recovery\.generated\.h" \[1\]/);
 	assert.match(output, /Functions\n  int keep\(\); \[1202\]/);
 	assert.doesNotMatch(output, /\[index truncated\]/);
 });
 
-test("reserves index space when warnings and a large index both exceed the budget", async (t) => {
+test("applies the output budget to navigation after repeated unsupported macros", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
 	const damaged = Array.from({ length: 1200 }, (_, i) => `UNKNOWN_MACRO_${i}(One)`).join("\n");
 	const safe = Array.from({ length: 900 }, (_, i) => `int ${"x".repeat(80)}_${i}();`).join("\n");
-	await writeFile(join(host.directory, "large-index-and-warnings.cpp"), `#include "Recovery.generated.h"\n${damaged}\n${safe}\n`);
-	const result = await host.index("large-index-and-warnings.cpp");
+	await writeFile(join(host.directory, "large-index-with-unsupported-macros.cpp"), `#include "Recovery.generated.h"\n${damaged}\n${safe}\n`);
+	const result = await host.index("large-index-with-unsupported-macros.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
 	assert.equal(Buffer.byteLength(output) <= 32768, true);
 	assert.equal(output.split("\n").length <= 1000, true);
-	assert.match(output, /^Tree-sitter warnings/);
-	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
-	assert.match(output, /\d+ more recovery warnings omitted/);
-	assert.match(output, /Functions\n  int x+/);
+	assertNoParserDiagnostics(output);
+	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
+	assert.match(output, /Functions\n  int x+_0\(\); \[1202\]/);
 	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
 });
 
@@ -1435,7 +1418,7 @@ int after();
 	const result = await host.index("nested-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /class AOuter \[2-9\]/);
 	assert.match(output, /class AInner \[3-7\]/);
 	assert.match(output, /int InnerNeighbor; \[5\]/);
@@ -1462,7 +1445,7 @@ int after();
 	const result = await host.index("enum-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[3(?:-\d+)?\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /int after\(\); \[10\]/);
 	assert.doesNotMatch(output, /EThing|UNKNOWN_MACRO|^\s+(?:One|Two|Three) \[/m);
 });
@@ -1485,7 +1468,7 @@ int After();
 	assert.match(output, /void Run\(\) \[4\]/);
 	assert.match(output, /int Value; \[5\]/);
 	assert.match(output, /int After\(\); \[7\]/);
-	assert.doesNotMatch(output, /omitted uncertain construct \[4/);
+	assertNoParserDiagnostics(output);
 });
 
 test("omits damaged inline bodies and exported classes without losing safe neighbors", async (t) => {
@@ -1506,7 +1489,6 @@ int after();
 `,
 			damaged: /void Bad\(\)/,
 			safe: [/class AThing \[2-8\]/, /int Field; \[6\]/, /void After\(\) \[7\]/, /int after\(\); \[9\]/],
-			warning: /C\+\+ omitted uncertain construct \[3-5\]/,
 		},
 		{
 			path: "export-class-recovery.cpp",
@@ -1518,7 +1500,6 @@ int after();
 `,
 			damaged: /AThing|void Bad/,
 			safe: [/int after\(\); \[5\]/],
-			warning: /C\+\+ omitted uncertain construct \[2-4\]/,
 		},
 	];
 	for (const fixture of fixtures) {
@@ -1526,7 +1507,7 @@ int after();
 		const result = await host.index(fixture.path);
 		assert.notEqual(result.isError, true);
 		const output = text(result);
-		assert.match(output, fixture.warning, fixture.path);
+		assertNoParserDiagnostics(output);
 		assert.doesNotMatch(output, fixture.damaged, fixture.path);
 		for (const safe of fixture.safe) assert.match(output, safe, fixture.path);
 		assert.doesNotMatch(output, /UNKNOWN_MACRO/, fixture.path);
@@ -1547,7 +1528,7 @@ int after();
 	const result = await host.index("annotation-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[3\]/);
+	assertNoParserDiagnostics(output);
 	assert.doesNotMatch(output, /AThing|UNKNOWN_MACRO/);
 	assert.match(output, /int after\(\); \[7\]/);
 });
@@ -1566,7 +1547,6 @@ T After(T Value) { return Value; }
 `,
 			damaged: "T Bad(T Value)",
 			safe: "T After(T Value)",
-			warningLine: 3,
 		},
 		{
 			path: "export-recovery.cpp",
@@ -1576,7 +1556,6 @@ void After();
 `,
 			damaged: "void Bad()",
 			safe: "void After()",
-			warningLine: 2,
 		},
 	];
 	for (const fixture of fixtures) {
@@ -1584,8 +1563,7 @@ void After();
 		const result = await host.index(fixture.path);
 		assert.notEqual(result.isError, true);
 		const output = text(result);
-		assert.match(output, new RegExp(`C\\+\\+ omitted uncertain construct \\[${fixture.warningLine}\\]`), fixture.path);
-		assert.match(output, new RegExp(`C\\+\\+ syntax recovery \\[${fixture.warningLine}\\]`), fixture.path);
+		assertNoParserDiagnostics(output);
 		assert.doesNotMatch(output, new RegExp(fixture.damaged.replace(/[()]/g, "\\$&")), fixture.path);
 		assert.match(output, new RegExp(fixture.safe.replace(/[()]/g, "\\$&")), fixture.path);
 		assert.doesNotMatch(output, /UNKNOWN_MACRO/, fixture.path);
@@ -1604,9 +1582,7 @@ int Safe();
 	const result = await host.index("same-line-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
-	assert.match(output, /C\+\+ omitted uncertain construct \[3\]/);
-	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /int Safe\(\); \[5\]/);
 	assert.doesNotMatch(output, /class Bad|void Bad|namespace API|int Inside|UNKNOWN_MACRO/);
 });
@@ -1621,7 +1597,7 @@ int After();
 	const result = await host.index("separated-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
+	assertNoParserDiagnostics(output);
 	assert.match(output, /int Safe\(\); \[2\]/);
 	assert.match(output, /int After\(\); \[3\]/);
 	assert.doesNotMatch(output, /UNKNOWN_MACRO/);
@@ -1646,8 +1622,7 @@ int after();
 	const result = await host.index("conditional-recovery.cpp");
 	assert.notEqual(result.isError, true);
 	const output = text(result);
-	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
-	assert.match(output, /C\+\+ conditional branches not evaluated \[3-9\]/);
+	assertNoParserDiagnostics(output);
 	assert.doesNotMatch(output, /int Bad;/);
 	assert.match(output, /int Neighbor; \[6\]/);
 	assert.match(output, /int Good; \[8\]/);
@@ -1722,11 +1697,7 @@ int after();
 `);
 	const result = await host.index("conditional-context.cpp");
 	assert.notEqual(result.isError, true);
-	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
-  C++ conditional branches not evaluated [4-8]
-  C++ conditional branches not evaluated [12-16]
-
-Includes
+	assert.equal(text(result), `Includes
   #include "Context.generated.h" [1]
 
 Types
