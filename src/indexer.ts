@@ -5,6 +5,8 @@ import Parser from "tree-sitter";
 import C from "tree-sitter-c";
 import Cpp from "tree-sitter-cpp";
 import Rust from "tree-sitter-rust";
+import { normalizeUnrealSource } from "./unreal.ts";
+import type { UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
 const MAX_LINES = 1000;
@@ -19,16 +21,74 @@ type Entry = {
 	children?: Entry[];
 };
 
+type UnrealContext = {
+	macros: UnrealMacro[];
+	omitted: Set<Parser.SyntaxNode>;
+};
+
 type LanguageDefinition = {
 	grammar: unknown;
 	label: string;
-	walk: (nodes: Parser.SyntaxNode[], projection: SourceProjection) => Entry[];
+	walk: (nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext) => Entry[];
 };
 
 function parse(parser: Parser, language: unknown, source: string): Parser.Tree {
 	parser.setLanguage(language);
 	// The 0.21 native binding sizes its UTF-16 buffer in bytes, not characters.
 	return parser.parse(source, undefined, { bufferSize: Math.max(32768, source.length * 2 + 2) });
+}
+
+function nodeContainsRange(node: Parser.SyntaxNode, start: number, end: number): boolean {
+	return node.startIndex <= start && node.endIndex >= end;
+}
+
+function uncertainMacroAt(macros: UnrealMacro[], node: Parser.SyntaxNode): UnrealMacro | undefined {
+	return macros.find((macro) => !macro.verifiedAnnotation && macro.declarationPosition && nodeContainsRange(node, macro.start, macro.end));
+}
+
+const CPP_DECLARATION_NODES = new Set([
+	"template_declaration",
+	"function_definition",
+	"declaration",
+	"namespace_definition",
+	"field_declaration",
+	"enum_specifier",
+	"alias_declaration",
+	"class_specifier",
+	"struct_specifier",
+	"ERROR",
+]);
+const CPP_CONTAINER_NODES = new Set([
+	"template_declaration",
+	"namespace_definition",
+	"enum_specifier",
+	"class_specifier",
+	"struct_specifier",
+]);
+
+function hasErrorDeclarationDescendant(node: Parser.SyntaxNode): boolean {
+	return node.namedChildren.some((child) => {
+		return (CPP_DECLARATION_NODES.has(child.type) && child.hasError) || hasErrorDeclarationDescendant(child);
+	});
+}
+
+function omitUnrealDeclaration(node: Parser.SyntaxNode, unreal: UnrealContext | undefined): boolean {
+	if (!unreal) return false;
+	if (node.type === "expression_statement") {
+		if (!uncertainMacroAt(unreal.macros, node)) return false;
+		unreal.omitted.add(node);
+		return true;
+	}
+	if (!CPP_DECLARATION_NODES.has(node.type)) return false;
+	// Containers inherit errors from their members. Walk through them so one
+	// damaged declaration does not hide trustworthy siblings or nested types.
+	if (CPP_CONTAINER_NODES.has(node.type)) {
+		if (!node.hasError || hasErrorDeclarationDescendant(node)) return false;
+	} else if (!node.hasError && !uncertainMacroAt(unreal.macros, node)) {
+		return false;
+	}
+	unreal.omitted.add(node);
+	return true;
 }
 
 function clean(text: string): string {
@@ -221,16 +281,21 @@ function cEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection): Ent
 	return entries;
 }
 
-function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection): Entry | undefined {
+function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, unreal?: UnrealContext): Entry | undefined {
+	if (omitUnrealDeclaration(node, unreal)) return undefined;
 	if (node.type === "template_declaration") {
 		const parameters = node.childForFieldName("parameters");
 		const declared = node.namedChildren.find((child) => child !== parameters);
-		const entry = declared ? cppDeclaration(declared, projection) : undefined;
+		const entry = declared ? cppDeclaration(declared, projection, unreal) : undefined;
 		return entry && parameters
 			? { ...entry, text: clean(`template ${projection.text(parameters)} ${entry.text}`), range: projection.range(node) }
 			: entry;
 	}
 	if (node.type === "function_definition") {
+		if (unreal && !isFunctionDeclarator(node.childForFieldName("declarator"))) {
+			unreal.omitted.add(node);
+			return undefined;
+		}
 		return { section: "Functions", text: header(node, projection), range: projection.range(node) };
 	}
 	if (node.type === "declaration" && isFunctionDeclarator(node.childForFieldName("declarator"))) {
@@ -243,7 +308,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection): 
 			text: header(node, projection),
 			range: projection.range(node),
 			children: (body?.namedChildren ?? []).flatMap((child) => {
-				const entry = cppDeclaration(child, projection);
+				const entry = cppDeclaration(child, projection, unreal);
 				return entry ? [entry] : [];
 			}),
 		};
@@ -251,7 +316,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection): 
 	if (node.type === "field_declaration") {
 		const type = node.childForFieldName("type");
 		if (type?.type === "class_specifier" || type?.type === "struct_specifier") {
-			return cppDeclaration(type, projection);
+			return cppDeclaration(type, projection, unreal);
 		}
 		return {
 			section: isFunctionDeclarator(node.childForFieldName("declarator")) ? "Functions" : "Types",
@@ -284,7 +349,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection): 
 			text: header(node, projection),
 			range: projection.range(node),
 			children: body.namedChildren.flatMap((child) => {
-				const entry = cppDeclaration(child, projection);
+				const entry = cppDeclaration(child, projection, unreal);
 				return entry ? [entry] : [];
 			}),
 		};
@@ -292,15 +357,15 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection): 
 	return undefined;
 }
 
-function cppEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection): Entry[] {
+function cppEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
 	return nodes.flatMap((node) => {
 		if (["preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"].includes(node.type)) {
-			return cppEntries(node.namedChildren, projection);
+			return cppEntries(node.namedChildren, projection, unreal);
 		}
 		if (node.type === "preproc_include") {
 			return [{ section: "Includes" as const, text: clean(projection.text(node)), range: projection.range(node) }];
 		}
-		const entry = cppDeclaration(node, projection);
+		const entry = cppDeclaration(node, projection, unreal);
 		return entry ? [entry] : [];
 	});
 }
@@ -311,10 +376,19 @@ const languages: Record<Language, LanguageDefinition> = {
 	rust: { grammar: Rust, label: "Rust", walk: rustEntries },
 };
 
-function syntaxWarnings(node: Parser.SyntaxNode, label: string, projection: SourceProjection): string[] {
+function syntaxWarnings(
+	node: Parser.SyntaxNode,
+	label: string,
+	projection: SourceProjection,
+	omitted?: Set<Parser.SyntaxNode>,
+): string[] {
 	if (!node.hasError) return [];
 	const warnings: string[] = [];
 	function visit(current: Parser.SyntaxNode): void {
+		if (omitted?.has(current)) {
+			if (current.hasError) warnings.push(`  ${label} syntax recovery ${projection.range(current)}`);
+			return;
+		}
 		if (current.type === "ERROR" || current.isMissing) {
 			warnings.push(`  ${label} syntax recovery ${projection.range(current)}`);
 		}
@@ -327,10 +401,19 @@ function syntaxWarnings(node: Parser.SyntaxNode, label: string, projection: Sour
 export function indexSource(source: string, language: Language): string {
 	const definition = languages[language];
 	const parser = new Parser();
-	const tree = parse(parser, definition.grammar, source);
+	const normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
+	const tree = parse(parser, definition.grammar, normalized?.text ?? source);
 	const projection = createSourceProjection(source);
-	const output = render(definition.walk(tree.rootNode.namedChildren, projection));
-	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection);
+	const unreal: UnrealContext | undefined = normalized
+		? { macros: normalized.macros, omitted: new Set() }
+		: undefined;
+	const output = render(definition.walk(tree.rootNode.namedChildren, projection, unreal));
+	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal?.omitted);
+	if (unreal) {
+		for (const node of unreal.omitted) {
+			warnings.push(`  C++ omitted uncertain construct ${projection.range(node)}`);
+		}
+	}
 	if (warnings.length === 0) return truncate(output);
 	const header = `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):\n${warnings.join("\n")}\n\n`;
 	return truncate(`${header}${output}`);

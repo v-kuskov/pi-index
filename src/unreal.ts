@@ -1,0 +1,397 @@
+// Copyright (C) 2026 v-kuskov/pi-index contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+const ANNOTATION_MACROS = new Set([
+	"UCLASS",
+	"USTRUCT",
+	"UENUM",
+	"UINTERFACE",
+	"UFUNCTION",
+	"UPROPERTY",
+	"GENERATED_BODY",
+	"GENERATED_UCLASS_BODY",
+	"GENERATED_USTRUCT_BODY",
+	"GENERATED_UINTERFACE_BODY",
+]);
+const REFLECTED_TYPE_MACROS = new Set(["UCLASS", "USTRUCT", "UENUM", "UINTERFACE"]);
+const GENERATED_BODY_MACROS = new Set([
+	"GENERATED_BODY",
+	"GENERATED_UCLASS_BODY",
+	"GENERATED_USTRUCT_BODY",
+	"GENERATED_UINTERFACE_BODY",
+]);
+const MEMBER_ANNOTATION_MACROS = new Set(["UFUNCTION", "UPROPERTY"]);
+
+export type UnrealMacro = {
+	name: string;
+	start: number;
+	end: number;
+	verifiedAnnotation: boolean;
+	declarationPosition: boolean;
+};
+
+export type UnrealNormalization = {
+	text: string;
+	macros: UnrealMacro[];
+};
+
+type Token = {
+	text: string;
+	start: number;
+	end: number;
+	kind: "code" | "literal" | "annotation" | "macro";
+};
+
+type Candidate = {
+	name: string;
+	start: number;
+	end: number;
+	token: Token;
+};
+
+type MacroCandidate = {
+	name: string;
+	start: number;
+	end: number;
+	token: Token;
+	balanced: boolean;
+};
+
+type BracePair = {
+	open: Token;
+	close: Token | undefined;
+	classBody: boolean;
+};
+
+type Scan = {
+	tokens: Token[];
+	candidates: Candidate[];
+	macros: MacroCandidate[];
+	generatedHeader: boolean;
+};
+
+function isIdentifierStart(char: string | undefined): boolean {
+	return char !== undefined && /[A-Za-z_]/.test(char);
+}
+
+function isIdentifierPart(char: string | undefined, index: number): boolean {
+	if (char === "\uFEFF" && index === 0) return false;
+	return char !== undefined && (/[A-Za-z0-9_]/.test(char) || char.charCodeAt(0) > 127);
+}
+
+function isMacroName(name: string): boolean {
+	return name.length > 1 && /^[A-Z][A-Z0-9_]*$/.test(name);
+}
+
+function skipLineComment(source: string, start: number): number {
+	const end = source.indexOf("\n", start + 2);
+	return end === -1 ? source.length : end;
+}
+
+function skipBlockComment(source: string, start: number): number {
+	const end = source.indexOf("*/", start + 2);
+	return end === -1 ? source.length : end + 2;
+}
+
+function skipQuoted(source: string, start: number, quote: string): number {
+	let index = start + 1;
+	while (index < source.length) {
+		if (source[index] === "\\") {
+			index += 2;
+		} else if (source[index] === quote) {
+			return index + 1;
+		} else {
+			index++;
+		}
+	}
+	return index;
+}
+
+// Return undefined when the text at start is not a raw-string introducer.
+// An unterminated but otherwise valid raw string consumes the remaining input.
+function rawStringEnd(source: string, start: number): number | undefined {
+	if (start > 0 && isIdentifierPart(source[start - 1], start - 1)) return undefined;
+	const match = /^(?:u8|u|U|L)?R"/.exec(source.slice(start));
+	if (!match) return undefined;
+	const delimiterStart = start + match[0].length;
+	const openingEnd = source.indexOf("(", delimiterStart);
+	const lineEnd = source.indexOf("\n", delimiterStart);
+	if (openingEnd === -1 || (lineEnd !== -1 && openingEnd > lineEnd)) return undefined;
+	const delimiter = source.slice(delimiterStart, openingEnd);
+	if (delimiter.length > 16 || /[\s\\)]/.test(delimiter)) return undefined;
+	const closing = `)${delimiter}"`;
+	const end = source.indexOf(closing, openingEnd + 1);
+	return end === -1 ? source.length : end + closing.length;
+}
+
+function skippedLexicalEnd(source: string, start: number): number | undefined {
+	const char = source[start];
+	const next = source[start + 1];
+	if (char === "/" && next === "/") return skipLineComment(source, start);
+	if (char === "/" && next === "*") return skipBlockComment(source, start);
+	if (char === '"' || char === "'") return skipQuoted(source, start, char);
+	return rawStringEnd(source, start);
+}
+
+function skipSpaceAndComments(source: string, start: number): number {
+	let index = start;
+	while (index < source.length) {
+		if (/\s/.test(source[index])) {
+			index++;
+			continue;
+		}
+		if (source[index] === "/" && source[index + 1] === "/") {
+			index = skipLineComment(source, index);
+			continue;
+		}
+		if (source[index] === "/" && source[index + 1] === "*") {
+			index = skipBlockComment(source, index);
+			continue;
+		}
+		break;
+	}
+	return index;
+}
+
+function balancedInvocationEnd(source: string, opening: number): number | undefined {
+	const stack = ["("];
+	let index = opening + 1;
+	while (index < source.length && stack.length > 0) {
+		const lexicalEnd = skippedLexicalEnd(source, index);
+		if (lexicalEnd !== undefined) {
+			index = lexicalEnd;
+			continue;
+		}
+		const char = source[index];
+		if (char === "(" || char === "[" || char === "{") {
+			stack.push(char);
+		} else if (char === ")" || char === "]" || char === "}") {
+			const expected = char === ")" ? "(" : char === "]" ? "[" : "{";
+			if (stack.pop() !== expected) return undefined;
+			if (stack.length === 0) return index + 1;
+		}
+		index++;
+	}
+	return undefined;
+}
+
+function generatedIncludeAt(source: string, start: number): boolean {
+	const lineStart = source.lastIndexOf("\n", start - 1) + 1;
+	const prefix = source.slice(lineStart, start);
+	if (!/^[\t \r\uFEFF]*$/.test(prefix)) return false;
+	let index = skipSpaceAndComments(source, start + 1);
+	const include = /^include\b/.exec(source.slice(index));
+	if (!include) return false;
+	index = skipSpaceAndComments(source, index + include[0].length);
+	const opener = source[index];
+	if (opener !== '"' && opener !== "<") return false;
+	const closer = opener === '"' ? '"' : ">";
+	const end = source.indexOf(closer, index + 1);
+	const lineEnd = source.indexOf("\n", index + 1);
+	if (end === -1 || (lineEnd !== -1 && end > lineEnd)) return false;
+	return source.slice(index + 1, end).endsWith(".generated.h");
+}
+
+function scan(source: string): Scan {
+	const tokens: Token[] = [];
+	const candidates: Candidate[] = [];
+	const macros: MacroCandidate[] = [];
+	let generatedHeader = false;
+	let index = 0;
+	const push = (text: string, start: number, end: number, kind: Token["kind"] = "code"): Token => {
+		const token = { text, start, end, kind };
+		tokens.push(token);
+		return token;
+	};
+	while (index < source.length) {
+		const char = source[index];
+		const next = source[index + 1];
+		if (char === "/" && next === "/") {
+			index = skipLineComment(source, index);
+			continue;
+		}
+		if (char === "/" && next === "*") {
+			index = skipBlockComment(source, index);
+			continue;
+		}
+		const rawEnd = rawStringEnd(source, index);
+		if (rawEnd !== undefined) {
+			push("literal", index, rawEnd, "literal");
+			index = rawEnd;
+			continue;
+		}
+		if (char === '"' || char === "'") {
+			const end = skipQuoted(source, index, char);
+			push("literal", index, end, "literal");
+			index = end;
+			continue;
+		}
+		if (char === "#" && generatedIncludeAt(source, index)) generatedHeader = true;
+		if (isIdentifierStart(char) && (index === 0 || !isIdentifierPart(source[index - 1], index - 1))) {
+			const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(index));
+			const name = match?.[0] ?? char;
+			const nameEnd = index + name.length;
+			const opening = skipSpaceAndComments(source, nameEnd);
+			if (source[opening] === "(" && (ANNOTATION_MACROS.has(name) || isMacroName(name))) {
+				const end = balancedInvocationEnd(source, opening);
+				if (end !== undefined) {
+					const kind = ANNOTATION_MACROS.has(name) ? "annotation" : "macro";
+					const token = push(name, index, end, kind);
+					const macro = { name, start: index, end, token, balanced: true };
+					macros.push(macro);
+					if (ANNOTATION_MACROS.has(name)) {
+						candidates.push({ name, start: index, end, token });
+					}
+					index = end;
+					continue;
+				}
+				if (ANNOTATION_MACROS.has(name) || isMacroName(name)) {
+					const token = push(name, index, nameEnd);
+					macros.push({ name, start: index, end: nameEnd, token, balanced: false });
+					index = nameEnd;
+					continue;
+				}
+			}
+			push(name, index, nameEnd);
+			index = nameEnd;
+			continue;
+		}
+		if (char.charCodeAt(0) > 127) {
+			// Non-ASCII text is opaque to this ASCII-delimiter scanner.
+			index++;
+			continue;
+		}
+		if (!/\s/.test(char)) push(char, index, index + 1);
+		index++;
+	}
+	return { tokens, candidates, macros, generatedHeader };
+}
+
+function lineStartOnlyWhitespace(source: string, position: number): boolean {
+	const lineStart = source.lastIndexOf("\n", position - 1) + 1;
+	return /^[\t \r\uFEFF]*$/.test(source.slice(lineStart, position));
+}
+
+function declarationStart(tokens: Token[], index: number, source: string): boolean {
+	const token = tokens[index];
+	const previous = tokens[index - 1];
+	if (!previous) return true;
+	if (previous.kind === "annotation" || previous.kind === "macro") return true;
+	if (["{", "}", ";", ":", ">", ")"].includes(previous.text)) return true;
+	return lineStartOnlyWhitespace(source, token.start);
+}
+
+function classOpenings(tokens: Token[], source: string): Set<Token> {
+	const openings = new Set<Token>();
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (token.text !== "class" && token.text !== "struct") continue;
+		if (tokens[index - 1]?.text === "enum") continue;
+		if (!declarationStart(tokens, index, source)) continue;
+		for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+			const current = tokens[cursor];
+			if (current.kind === "literal") break;
+			if (current.text === "{") {
+				openings.add(current);
+				break;
+			}
+			if ([";", "}", "(", ")", "="].includes(current.text)) break;
+		}
+	}
+	return openings;
+}
+
+function bracePairs(tokens: Token[], openings: Set<Token>): BracePair[] {
+	const stack: Token[] = [];
+	const pairs: BracePair[] = [];
+	for (const token of tokens) {
+		if (token.text === "{") {
+			stack.push(token);
+		} else if (token.text === "}" && stack.length > 0) {
+			const open = stack.pop()!;
+			pairs.push({ open, close: token, classBody: openings.has(open) });
+		}
+	}
+	for (const open of stack) {
+		pairs.push({ open, close: undefined, classBody: openings.has(open) });
+	}
+	return pairs;
+}
+
+function innermostPair(pairs: BracePair[], position: number): BracePair | undefined {
+	let result: BracePair | undefined;
+	for (const pair of pairs) {
+		const end = pair.close?.start ?? Number.POSITIVE_INFINITY;
+		if (position < pair.open.end || position > end) continue;
+		if (!result || pair.open.start > result.open.start) result = pair;
+	}
+	return result;
+}
+
+function nextDeclarationToken(tokens: Token[], index: number): Token | undefined {
+	let cursor = index + 1;
+	while (tokens[cursor]?.kind === "annotation" || tokens[cursor]?.kind === "macro") cursor++;
+	return tokens[cursor];
+}
+
+function verifiedCandidate(candidate: Candidate, tokens: Token[], pairs: BracePair[], source: string): boolean {
+	const index = tokens.indexOf(candidate.token);
+	const next = nextDeclarationToken(tokens, index);
+	const pair = innermostPair(pairs, candidate.start);
+	const inClassBody = pair?.classBody === true;
+	const atDeclarationStart = declarationStart(tokens, index, source);
+	if (REFLECTED_TYPE_MACROS.has(candidate.name)) {
+		return pair === undefined && atDeclarationStart && next !== undefined &&
+			["class", "struct", "enum"].includes(next.text);
+	}
+	if (!inClassBody || !atDeclarationStart) return false;
+	if (GENERATED_BODY_MACROS.has(candidate.name)) return true;
+	if (MEMBER_ANNOTATION_MACROS.has(candidate.name)) {
+		return next !== undefined && next.kind !== "literal" &&
+			![";", "}", "{", ":", "=", ",", "public", "private", "protected"].includes(next.text);
+	}
+	return false;
+}
+
+function macroDeclarationPosition(macro: MacroCandidate, tokens: Token[], pairs: BracePair[], source: string): boolean {
+	const index = tokens.indexOf(macro.token);
+	if (index < 0 || !declarationStart(tokens, index, source)) return false;
+	const pair = innermostPair(pairs, macro.start);
+	// Top-level and class-member macros are useful diagnostics. Macros inside
+	// function/initializer bodies are not declaration obstacles for this pass.
+	return pair === undefined || pair.classBody;
+}
+
+export function normalizeUnrealSource(source: string): UnrealNormalization | undefined {
+	const scanned = scan(source);
+	const openings = classOpenings(scanned.tokens, source);
+	const pairs = bracePairs(scanned.tokens, openings);
+	const verified = new Set<Candidate>();
+	for (const candidate of scanned.candidates) {
+		if (verifiedCandidate(candidate, scanned.tokens, pairs, source)) verified.add(candidate);
+	}
+	const strongMarker = scanned.generatedHeader || [...verified].some((candidate) => {
+		return REFLECTED_TYPE_MACROS.has(candidate.name) || GENERATED_BODY_MACROS.has(candidate.name);
+	});
+	if (!strongMarker) return undefined;
+	let text = "";
+	let offset = 0;
+	for (const candidate of scanned.candidates) {
+		if (!verified.has(candidate)) continue;
+		text += source.slice(offset, candidate.start);
+		text += source.slice(candidate.start, candidate.end).replace(/[^\r\n]/g, " ");
+		offset = candidate.end;
+	}
+	text += source.slice(offset);
+	if (text.length !== source.length || text.replace(/[^\r\n]/g, "") !== source.replace(/[^\r\n]/g, "")) {
+		throw new Error("Unreal annotation normalization changed source coordinates");
+	}
+	const macros = scanned.macros.map((macro) => ({
+		name: macro.name,
+		start: macro.start,
+		end: macro.end,
+		verifiedAnnotation: [...verified].some((candidate) => candidate.start === macro.start && candidate.end === macro.end),
+		declarationPosition: macro.balanced && macroDeclarationPosition(macro, scanned.tokens, pairs, source),
+	}));
+	return { text, macros };
+}
