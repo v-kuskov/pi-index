@@ -946,3 +946,93 @@ test("visibly truncates output within 32768 UTF-8 bytes", async (t) => {
 	assert.equal(Buffer.byteLength(output) <= 32768, true);
 	assert.match(output, /\.\.\. \[index truncated\] \.\.\.\n$/);
 });
+
+test("retains Unreal template, nested type, namespace, and inline method navigation", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "template-context.cpp"), `#include "Templates.generated.h"
+template <typename T, int N = 4>
+class AArray {
+public:
+	using Element = T;
+	template <typename U>
+	struct Converter {
+		U Convert(T Value) const { return static_cast<U>(Value); }
+	};
+protected:
+	T Items[N];
+};
+namespace outer {
+namespace inner {
+template <typename T>
+T Identity(T Value) { return Value; }
+}
+}
+`);
+	const result = await host.index("template-context.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Templates.generated.h" [1]
+
+Types
+  template <typename T, int N = 4> class AArray [2-12]
+    using Element = T; [5]
+    template <typename U> struct Converter [6-9]
+      U Convert(T Value) const [8]
+    T Items[N]; [11]
+
+Namespaces
+  namespace outer [13-18]
+    namespace inner [14-17]
+      template <typename T> T Identity(T Value) [15-16]
+`);
+	assert.doesNotMatch(text(result), /return |static_cast|public:|protected:/);
+});
+
+test("retains Unreal declarations in nested conditional contexts without evaluating branches", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "conditional-context.cpp"), `#include "Context.generated.h"
+class AContext {
+public:
+#if PLATFORM_WINDOWS
+	int WindowsValue;
+#else
+	int OtherValue;
+#endif
+	void Run() { return; }
+};
+namespace outer {
+#if FEATURE_ENABLED
+	struct FInside {
+		int Value;
+	};
+#endif
+}
+int after();
+`);
+	const result = await host.index("conditional-context.cpp");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ conditional branches not evaluated [4-8]
+  C++ conditional branches not evaluated [12-16]
+
+Includes
+  #include "Context.generated.h" [1]
+
+Types
+  class AContext [2-10]
+    int WindowsValue; [5]
+    int OtherValue; [7]
+    void Run() [9]
+
+Namespaces
+  namespace outer [11-17]
+    struct FInside [13-15]
+      int Value; [14]
+
+Functions
+  int after(); [18]
+`);
+	assert.doesNotMatch(text(result), /return;|public:|#if|#else|#endif/);
+});
