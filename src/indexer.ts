@@ -5,7 +5,7 @@ import Parser from "tree-sitter";
 import C from "tree-sitter-c";
 import Cpp from "tree-sitter-cpp";
 import Rust from "tree-sitter-rust";
-import { normalizeUnrealSource } from "./unreal.ts";
+import { normalizeEmptyBraceDefaultArguments, normalizeUnrealSource } from "./unreal.ts";
 import type { UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
@@ -401,7 +401,12 @@ function syntaxWarnings(
 export function indexSource(source: string, language: Language): string {
 	const definition = languages[language];
 	const parser = new Parser();
-	const normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
+	let normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
+	if (normalized) {
+		const recovered = parse(parser, definition.grammar, normalized.text);
+		const text = normalizeEmptyBraceDefaultArguments(normalized.text, recovered.rootNode);
+		if (text !== normalized.text) normalized = { ...normalized, text };
+	}
 	const tree = parse(parser, definition.grammar, normalized?.text ?? source);
 	const projection = createSourceProjection(source);
 	const unreal: UnrealContext | undefined = normalized

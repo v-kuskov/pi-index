@@ -630,6 +630,77 @@ int valid();
 	assert.doesNotMatch(text(result), /Unable to index|syntax error/);
 });
 
+test("retains Unreal methods with empty-brace default arguments through the registered tool", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "empty-brace-default.h"), `#include "Thing.generated.h"
+UCLASS()
+class AThing : public AActor
+{
+	GENERATED_BODY()
+public:
+	UPROPERTY(EditAnywhere)
+	int Value;
+	UFUNCTION(BlueprintCallable)
+	void RequestReset(const TOptional<FTransform>& Transform = {});
+	void After();
+};
+int valid();
+`);
+	const result = await host.index("empty-brace-default.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class AThing : public AActor [3-12]
+    int Value; [8]
+    void RequestReset(const TOptional<FTransform>& Transform = {}); [10]
+    void After(); [11]
+
+Functions
+  int valid(); [13]
+`);
+});
+
+test("scopes empty-brace recovery without rewriting unrelated initializers", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "scoped-empty-brace.h"), `#include "Thing.generated.h"
+UCLASS()
+class AThing
+{
+	GENERATED_BODY()
+public:
+	int Empty{};
+	int Values[2] = { 1, 2 };
+	void Keep(const T& Value = {});
+	void Uncertain(const T& Value = { 1 });
+	void After();
+};
+int valid();
+`);
+	const result = await host.index("scoped-empty-brace.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):
+  C++ syntax recovery [10]
+  C++ omitted uncertain construct [10]
+
+Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class AThing [3-12]
+    int Empty{}; [7]
+    int Values[2] = { 1, 2 }; [8]
+    void Keep(const T& Value = {}); [9]
+    void After(); [11]
+
+Functions
+  int valid(); [13]
+`);
+});
+
 test("preserves original source text and locations for Unicode and CRLF input", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
