@@ -284,6 +284,25 @@ typedef unsigned long Size;
 	assert.doesNotMatch(text(result), /Tree-sitter warnings/);
 });
 
+test("continues backslash-newline comments without activating Unreal or C++ header detection", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	for (const [name, newline] of [["continued-lf.h", "\n"], ["continued-crlf.h", "\r\n"]]) {
+		await writeFile(join(host.directory, name), [
+			"// UCLASS() and a continued comment \\",
+			'#include "Fake.generated.h"',
+			"typedef struct Foo { int Value; } Foo;",
+			"",
+		].join(newline));
+		const result = await host.index(name);
+		assert.notEqual(result.isError, true);
+		assert.equal(text(result), `Types
+  typedef struct Foo Foo; [3]
+    int Value; [3]
+`, name);
+	}
+});
+
 test("indexes a representative Unreal reflected type with original signatures and locations", async (t) => {
 	const host = await createHost();
 	t.after(() => host.close());
@@ -403,7 +422,7 @@ test("indexes allowlisted Unreal declaration macros from their original source",
 DECLARE_DELEGATE(FSimple);
 DECLARE_DELEGATE_OneParam(FOne, int32);
 DECLARE_MULTICAST_DELEGATE(FMulti);
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32, Value);
 DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All);
 int After();
 `);
@@ -416,11 +435,37 @@ Macros
   DECLARE_DELEGATE(FSimple); [2]
   DECLARE_DELEGATE_OneParam(FOne, int32); [3]
   DECLARE_MULTICAST_DELEGATE(FMulti); [4]
-  DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32); [5]
+  DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamic, int32, Value); [5]
   DECLARE_LOG_CATEGORY_EXTERN(LogThing, Log, All); [6]
 
 Functions
   int After(); [7]
+`);
+});
+
+test("indexes verified Unreal event and dynamic delegate arities", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "delegate-arities.h"), `#include "Thing.generated.h"
+DECLARE_EVENT(AThing, FEvent);
+DECLARE_EVENT_OneParam(AThing, FEvent, int32);
+DECLARE_DYNAMIC_DELEGATE_OneParam(FDynamic, int32, Value);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamicMulti, int32, Value);
+int After();
+`);
+	const result = await host.index("delegate-arities.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Macros
+  DECLARE_EVENT(AThing, FEvent); [2]
+  DECLARE_EVENT_OneParam(AThing, FEvent, int32); [3]
+  DECLARE_DYNAMIC_DELEGATE_OneParam(FDynamic, int32, Value); [4]
+  DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FDynamicMulti, int32, Value); [5]
+
+Functions
+  int After(); [6]
 `);
 });
 
@@ -492,6 +537,54 @@ int After();
 	assert.match(output, /int Before\(\); \[4\]/);
 	assert.match(output, /int After\(\); \[6\]/);
 	assert.doesNotMatch(output, /FNested/);
+});
+
+test("preserves constructor-like uppercase names and non-export API identifiers", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "uppercase-constructor.h"), `#include "Thing.generated.h"\nclass URL { public: URL(); int Value; };\nUNKNOWN_MACRO(One) void Bad();\nint After();\n`);
+	await writeFile(join(host.directory, "api-identifier.h"), `#include "Thing.generated.h"\nclass MY_API {}; MY_API Function(); int after();\n`);
+	const constructorResult = await host.index("uppercase-constructor.h");
+	assert.notEqual(constructorResult.isError, true);
+	const constructorOutput = text(constructorResult);
+	assert.match(constructorOutput, /class URL \[2\]/);
+	assert.match(constructorOutput, /URL\(\); \[2\]/);
+	assert.match(constructorOutput, /int Value; \[2\]/);
+	assert.match(constructorOutput, /C\+\+ omitted uncertain construct \[3\]/);
+	assert.doesNotMatch(constructorOutput, /omitted uncertain construct \[2\]|void Bad/);
+	assert.match(constructorOutput, /int After\(\); \[4\]/);
+	const apiResult = await host.index("api-identifier.h");
+	assert.notEqual(apiResult.isError, true);
+	assert.equal(text(apiResult), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  class MY_API [2]
+
+Functions
+  MY_API Function(); [2]
+  int after(); [2]
+`);
+});
+
+test("preserves enumerator UMETA annotations and their original ranges", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "umeta.h"), `#include "Thing.generated.h"\nUENUM()\nenum class EThing : uint8 {\n\tOne UMETA(DisplayName = "One"),\n\tInvalid = 0 UMETA(Hidden),\n\tTwo UMETA(\n\t\tDisplayName = "Two"\n\t)\n};\nint After();\n`);
+	const result = await host.index("umeta.h");
+	assert.notEqual(result.isError, true);
+	assert.equal(text(result), `Includes
+  #include "Thing.generated.h" [1]
+
+Types
+  enum class EThing : uint8 [3-9]
+    One UMETA(DisplayName = "One") [4]
+    Invalid = 0 UMETA(Hidden) [5]
+    Two UMETA( DisplayName = "Two" ) [6-8]
+
+Functions
+  int After(); [10]
+`);
 });
 
 test("does not erase arbitrary uppercase identifiers in Unreal mode", async (t) => {
@@ -676,6 +769,33 @@ test("detects a generated-body marker after an initial BOM", async (t) => {
 Functions
   int after(); [7]
 `);
+});
+
+test("only blanks empty generated-body macros and warns about nonempty forms", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	const macros = [
+		"GENERATED_BODY",
+		"GENERATED_UCLASS_BODY",
+		"GENERATED_USTRUCT_BODY",
+		"GENERATED_UINTERFACE_BODY",
+		"GENERATED_IINTERFACE_BODY",
+	];
+	for (const macro of macros) {
+		for (const args of ["", "Unknown"]) {
+			const name = `${macro}-${args || "empty"}.h`;
+			await writeFile(join(host.directory, name), `#include "Thing.generated.h"\nclass AThing {\n\t${macro}(${args})\n\tint Value;\n};\nint After();\n`);
+			const result = await host.index(name);
+			assert.notEqual(result.isError, true);
+			const output = text(result);
+			assert.match(output, /class AThing \[2-5\]/, name);
+			assert.match(output, /int Value; \[4\]/, name);
+			assert.match(output, /int After\(\); \[6\]/, name);
+			assert.doesNotMatch(output, /GENERATED_/, name);
+			if (args) assert.match(output, /C\+\+ omitted uncertain construct \[3\]/, name);
+			else assert.doesNotMatch(output, /Tree-sitter warnings/, name);
+		}
+	}
 });
 
 test("warns about unknown Unreal macros without guessing their declaration kind", async (t) => {
@@ -1403,6 +1523,25 @@ void After();
 		assert.match(output, new RegExp(fixture.safe.replace(/[()]/g, "\\$&")), fixture.path);
 		assert.doesNotMatch(output, /UNKNOWN_MACRO/, fixture.path);
 	}
+});
+
+test("omits same-line declarations attached to unknown Unreal macros", async (t) => {
+	const host = await createHost();
+	t.after(() => host.close());
+	await writeFile(join(host.directory, "same-line-recovery.cpp"), `#include "Recovery.generated.h"
+UNKNOWN_MACRO(One) class Bad {};
+UNKNOWN_MACRO(One) void Bad();
+namespace API UNKNOWN_MACRO(One) Demo { int Inside; }
+int Safe();
+`);
+	const result = await host.index("same-line-recovery.cpp");
+	assert.notEqual(result.isError, true);
+	const output = text(result);
+	assert.match(output, /C\+\+ omitted uncertain construct \[2\]/);
+	assert.match(output, /C\+\+ omitted uncertain construct \[3\]/);
+	assert.match(output, /C\+\+ omitted uncertain construct \[4\]/);
+	assert.match(output, /int Safe\(\); \[5\]/);
+	assert.doesNotMatch(output, /class Bad|void Bad|namespace API|int Inside|UNKNOWN_MACRO/);
 });
 
 test("retains a semicolon-separated neighbor after an unknown Unreal macro", async (t) => {

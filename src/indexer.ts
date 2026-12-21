@@ -49,7 +49,7 @@ function nodeContainsRange(node: Parser.SyntaxNode, start: number, end: number):
 }
 
 function uncertainMacroAt(macros: UnrealMacro[], node: Parser.SyntaxNode): UnrealMacro | undefined {
-	return macros.find((macro) => !macro.verifiedAnnotation && macro.declarationPosition && nodeContainsRange(node, macro.start, macro.end));
+	return macros.find((macro) => !macro.verifiedAnnotation && nodeContainsRange(node, macro.start, macro.end));
 }
 
 const CPP_DECLARATION_NODES = new Set([
@@ -79,8 +79,23 @@ function hasErrorDeclarationDescendant(node: Parser.SyntaxNode): boolean {
 	});
 }
 
+function isConstructorDeclaration(node: Parser.SyntaxNode): boolean {
+	if (!["declaration", "field_declaration", "function_definition"].includes(node.type) || node.hasError) return false;
+	if (node.childForFieldName("type")) return false;
+	const declarator = node.childForFieldName("declarator");
+	if (declarator?.type !== "function_declarator") return false;
+	const name = declarator.childForFieldName("declarator");
+	const container = node.parent?.parent;
+	if (!name || !container || !["class_specifier", "struct_specifier"].includes(container.type)) return false;
+	const className = container.childForFieldName("name")?.text;
+	return className !== undefined && (name.text === className || name.text === `~${className}`);
+}
+
 function omitUnrealDeclaration(node: Parser.SyntaxNode, unreal: UnrealContext | undefined): boolean {
 	if (!unreal) return false;
+	// Tree-sitter represents constructors as type-less function declarators.
+	// Do not mistake their uppercase class name for an unknown macro.
+	if (isConstructorDeclaration(node)) return false;
 	if (node.type === "expression_statement") {
 		if (!uncertainMacroAt(unreal.macros, node)) return false;
 		unreal.omitted.add(node);
@@ -90,6 +105,21 @@ function omitUnrealDeclaration(node: Parser.SyntaxNode, unreal: UnrealContext | 
 	// Containers inherit errors from their members. Walk through them so one
 	// damaged declaration does not hide trustworthy siblings or nested types.
 	if (CPP_CONTAINER_NODES.has(node.type)) {
+		const body = node.childForFieldName("body");
+		const bodyStart = body?.startIndex ?? node.namedChildren.find((child) => {
+			return ["field_declaration_list", "declaration_list", "enumerator_list"].includes(child.type);
+		})?.startIndex;
+		const headerEnd = bodyStart ?? node.endIndex;
+		if (node.type !== "template_declaration" && bodyStart !== undefined) {
+			const headerHasError = node.children.some((child) => child.endIndex <= headerEnd && child.hasError);
+			const headerHasUncertainMacro = unreal.macros.some((macro) => {
+				return !macro.verifiedAnnotation && macro.start >= node.startIndex && macro.end <= headerEnd;
+			});
+			if (headerHasError || headerHasUncertainMacro) {
+				unreal.omitted.add(node);
+				return true;
+			}
+		}
 		if (!node.hasError || hasErrorDeclarationDescendant(node)) return false;
 	} else if (!node.hasError && !uncertainMacroAt(unreal.macros, node)) {
 		return false;
@@ -113,13 +143,19 @@ function range(node: Parser.SyntaxNode): string {
 type SourceProjection = {
 	text(node: Parser.SyntaxNode): string;
 	range(node: Parser.SyntaxNode): string;
+	enumeratorText?(node: Parser.SyntaxNode): string;
+	enumeratorRange?(node: Parser.SyntaxNode): string;
 	declarationText?(node: Parser.SyntaxNode): string | undefined;
 	exportedHeader?(node: Parser.SyntaxNode): string | undefined;
 };
 
 // The existing Node binding exposes JavaScript string coordinates. A future
 // parse-only representation must preserve those coordinates and line breaks.
-function createSourceProjection(source: string, exportRanges: { start: number; end: number }[] = []): SourceProjection {
+function createSourceProjection(
+	source: string,
+	exportRanges: { start: number; end: number }[] = [],
+	verifiedAnnotations: UnrealMacro[] = [],
+): SourceProjection {
 	const precedingExportStart = (node: Parser.SyntaxNode): number | undefined => {
 		let start = node.startIndex;
 		let found = false;
@@ -152,9 +188,33 @@ function createSourceProjection(source: string, exportRanges: { start: number; e
 		}
 		return found ? start : undefined;
 	};
+	const enumeratorEnd = (node: Parser.SyntaxNode): number => {
+		let end = node.endIndex;
+		for (const macro of verifiedAnnotations) {
+			if (macro.name !== "UMETA" || !macro.verifiedAnnotation || macro.start < end) continue;
+			const between = source.slice(end, macro.start);
+			if (!/^[\t \r\n]*$/.test(between)) break;
+			end = macro.end;
+		}
+		return end;
+	};
+	const enumeratorRange = (node: Parser.SyntaxNode): string => {
+		const end = enumeratorEnd(node);
+		if (end === node.endIndex) return range(node);
+		const start = node.startPosition.row + 1;
+		const endRow = source.slice(0, end).split("\n").length;
+		const lineEnd = source.lastIndexOf("\n", end - 1) + 1;
+		const column = end - lineEnd;
+		const adjustedEnd = column === 0 && endRow > start ? endRow - 1 : endRow;
+		return start === adjustedEnd ? `[${start}]` : `[${start}-${adjustedEnd}]`;
+	};
 	return {
 		text: (node) => source.slice(node.startIndex, node.endIndex),
 		range,
+		enumeratorText: verifiedAnnotations.length === 0 ? undefined : (node) => {
+			return source.slice(node.startIndex, enumeratorEnd(node));
+		},
+		enumeratorRange: verifiedAnnotations.length === 0 ? undefined : enumeratorRange,
 		declarationText: exportRanges.length === 0 ? undefined : (node) => {
 			const start = precedingExportStart(node);
 			return start === undefined ? undefined : source.slice(start, node.endIndex);
@@ -356,8 +416,9 @@ function cppDeclarations(
 					(CPP_CONDITIONAL_NODES.has(previous.parent?.type ?? "") &&
 						node.startPosition.row === previous.endPosition.row + 1)) ||
 				(previous.type === "expression_statement" && !projection.text(previous).trimEnd().endsWith(";") &&
-					node.startPosition.row === previous.endPosition.row + 1 &&
-					["class_specifier", "struct_specifier", "enum_specifier"].includes(node.type)));
+					(previous.endPosition.row === node.startPosition.row ||
+						(node.startPosition.row === previous.endPosition.row + 1 &&
+							["class_specifier", "struct_specifier", "enum_specifier"].includes(node.type)))));
 		const omittedBefore = unreal?.omitted.size ?? 0;
 		const entry: Entry | undefined = continuation ? undefined : cppDeclaration(node, projection, unreal);
 		if (continuation) unreal?.omitted.add(node);
@@ -438,8 +499,8 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 			range: projection.range(node),
 			children: body.namedChildren.map((child) => ({
 				section: "Types" as const,
-				text: clean(projection.text(child)),
-				range: projection.range(child),
+				text: clean(child.type === "enumerator" ? projection.enumeratorText?.(child) ?? projection.text(child) : projection.text(child)),
+				range: child.type === "enumerator" ? projection.enumeratorRange?.(child) ?? projection.range(child) : projection.range(child),
 			})),
 		};
 	}
@@ -546,7 +607,7 @@ export function indexSource(source: string, language: Language): string {
 		if (text !== normalized.text) normalized = { ...normalized, text };
 	}
 	const tree = parse(parser, definition.grammar, normalized?.text ?? source);
-	const projection = createSourceProjection(source, normalized?.exportRanges);
+	const projection = createSourceProjection(source, normalized?.exportRanges, normalized?.macros);
 	const unreal: UnrealContext | undefined = normalized
 		? {
 			macros: normalized.macros,

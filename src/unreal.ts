@@ -10,10 +10,12 @@ const ANNOTATION_MACROS = new Set([
 	"UINTERFACE",
 	"UFUNCTION",
 	"UPROPERTY",
+	"UMETA",
 	"GENERATED_BODY",
 	"GENERATED_UCLASS_BODY",
 	"GENERATED_USTRUCT_BODY",
 	"GENERATED_UINTERFACE_BODY",
+	"GENERATED_IINTERFACE_BODY",
 ]);
 const REFLECTED_TYPE_MACROS = new Set(["UCLASS", "USTRUCT", "UENUM", "UINTERFACE"]);
 const GENERATED_BODY_MACROS = new Set([
@@ -21,6 +23,7 @@ const GENERATED_BODY_MACROS = new Set([
 	"GENERATED_UCLASS_BODY",
 	"GENERATED_USTRUCT_BODY",
 	"GENERATED_UINTERFACE_BODY",
+	"GENERATED_IINTERFACE_BODY",
 ]);
 const MEMBER_ANNOTATION_MACROS = new Set(["UFUNCTION", "UPROPERTY"]);
 const DECLARATION_MACROS = new Map<string, number>([
@@ -32,11 +35,11 @@ const DECLARATION_MACROS = new Map<string, number>([
 	["DECLARE_MULTICAST_DELEGATE", 1],
 	["DECLARE_MULTICAST_DELEGATE_OneParam", 2],
 	["DECLARE_DYNAMIC_DELEGATE", 1],
-	["DECLARE_DYNAMIC_DELEGATE_OneParam", 2],
+	["DECLARE_DYNAMIC_DELEGATE_OneParam", 3],
 	["DECLARE_DYNAMIC_MULTICAST_DELEGATE", 1],
-	["DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam", 2],
-	["DECLARE_EVENT", 1],
-	["DECLARE_EVENT_OneParam", 2],
+	["DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam", 3],
+	["DECLARE_EVENT", 2],
+	["DECLARE_EVENT_OneParam", 3],
 	["DECLARE_LOG_CATEGORY_EXTERN", 3],
 	["DECLARE_LOG_CATEGORY_CLASS", 3],
 ]);
@@ -74,6 +77,7 @@ type Candidate = {
 	start: number;
 	end: number;
 	token: Token;
+	arguments: string[];
 };
 
 type MacroCandidate = {
@@ -91,6 +95,7 @@ type BracePair = {
 	close: Token | undefined;
 	classBody: boolean;
 	namespaceBody: boolean;
+	enumBody: boolean;
 };
 
 type Scan = {
@@ -114,8 +119,19 @@ function isMacroName(name: string): boolean {
 }
 
 function skipLineComment(source: string, start: number): number {
-	const end = source.indexOf("\n", start + 2);
-	return end === -1 ? source.length : end;
+	let index = start + 2;
+	while (index < source.length) {
+		const end = source.indexOf("\n", index);
+		if (end === -1) return source.length;
+		// C and C++ splice a backslash-newline before removing comments.
+		// Include both LF and CRLF in the skipped span without moving any
+		// source coordinates in the retained text.
+		let previous = end - 1;
+		if (source[previous] === "\r") previous--;
+		if (source[previous] !== "\\") return end;
+		index = end + 1;
+	}
+	return source.length;
 }
 
 function skipBlockComment(source: string, start: number): number {
@@ -246,7 +262,7 @@ function declarationMacroArguments(source: string): string[] {
 	}
 	if (stack.length > 0) return [];
 	args.push(source.slice(start).trim());
-	return args;
+	return args.length === 1 && args[0] === "" ? [] : args;
 }
 
 function scan(source: string): Scan {
@@ -295,11 +311,11 @@ function scan(source: string): Scan {
 				if (end !== undefined) {
 					const kind = ANNOTATION_MACROS.has(name) ? "annotation" : "macro";
 					const token = push(name, index, end, kind);
-					const args = declarationMacro ? declarationMacroArguments(source.slice(opening + 1, end - 1)) : [];
+					const args = declarationMacroArguments(source.slice(opening + 1, end - 1));
 					const macro = { name, start: index, end, token, balanced: true, bareDeclaration: false, arguments: args };
 					macros.push(macro);
 					if (ANNOTATION_MACROS.has(name)) {
-						candidates.push({ name, start: index, end, token });
+						candidates.push({ name, start: index, end, token, arguments: args });
 					}
 					index = end;
 					continue;
@@ -319,7 +335,7 @@ function scan(source: string): Scan {
 			}
 			const token = push(name, index, nameEnd);
 			if (name.endsWith("_API") && name.length > "_API".length) {
-				candidates.push({ name, start: index, end: nameEnd, token });
+				candidates.push({ name, start: index, end: nameEnd, token, arguments: [] });
 			}
 			index = nameEnd;
 			continue;
@@ -387,7 +403,24 @@ function namespaceOpenings(tokens: Token[], source: string): Set<Token> {
 	return openings;
 }
 
-function bracePairs(tokens: Token[], openings: Set<Token>, namespaces: Set<Token>): BracePair[] {
+function enumOpenings(tokens: Token[], source: string): Set<Token> {
+	const openings = new Set<Token>();
+	for (let index = 0; index < tokens.length; index++) {
+		if (tokens[index].text !== "enum" || !declarationStart(tokens, index, source)) continue;
+		for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+			const current = tokens[cursor];
+			if (current.kind === "literal") break;
+			if (current.text === "{") {
+				openings.add(current);
+				break;
+			}
+			if ([";", "}", ")", "="].includes(current.text)) break;
+		}
+	}
+	return openings;
+}
+
+function bracePairs(tokens: Token[], openings: Set<Token>, namespaces: Set<Token>, enums: Set<Token>): BracePair[] {
 	const stack: Token[] = [];
 	const pairs: BracePair[] = [];
 	for (const token of tokens) {
@@ -395,11 +428,11 @@ function bracePairs(tokens: Token[], openings: Set<Token>, namespaces: Set<Token
 			stack.push(token);
 		} else if (token.text === "}" && stack.length > 0) {
 			const open = stack.pop()!;
-			pairs.push({ open, close: token, classBody: openings.has(open), namespaceBody: namespaces.has(open) });
+			pairs.push({ open, close: token, classBody: openings.has(open), namespaceBody: namespaces.has(open), enumBody: enums.has(open) });
 		}
 	}
 	for (const open of stack) {
-		pairs.push({ open, close: undefined, classBody: openings.has(open), namespaceBody: namespaces.has(open) });
+		pairs.push({ open, close: undefined, classBody: openings.has(open), namespaceBody: namespaces.has(open), enumBody: enums.has(open) });
 	}
 	return pairs;
 }
@@ -430,8 +463,32 @@ function verifiedCandidate(candidate: Candidate, tokens: Token[], pairs: BracePa
 		return pair === undefined && atDeclarationStart && next !== undefined &&
 			["class", "struct", "enum"].includes(next.text);
 	}
+	if (candidate.name === "UMETA") {
+		if (pair?.enumBody !== true || pair.close === undefined) return false;
+		const following = tokens[index + 1];
+		if (following?.text !== "," && following !== pair.close) return false;
+		let cursor = index;
+		let round = 0;
+		let square = 0;
+		let curly = 0;
+		while (cursor > 0) {
+			const token = tokens[cursor - 1];
+			if (round === 0 && square === 0 && curly === 0 && (token.text === "," || token === pair.open)) break;
+			if (token.text === ")") round++;
+			else if (token.text === "(") round--;
+			else if (token.text === "]") square++;
+			else if (token.text === "[") square--;
+			else if (token.text === "}") curly++;
+			else if (token.text === "{") curly--;
+			if (round < 0 || square < 0 || curly < 0) return false;
+			cursor--;
+		}
+		const first = tokens[cursor];
+		return round === 0 && square === 0 && curly === 0 && first !== pair.open &&
+			first?.kind === "code" && /^[A-Za-z_]/.test(first.text) && first.start > pair.open.end;
+	}
 	if (!inClassBody || !atDeclarationStart) return false;
-	if (GENERATED_BODY_MACROS.has(candidate.name)) return true;
+	if (GENERATED_BODY_MACROS.has(candidate.name)) return candidate.arguments.length === 0;
 	if (MEMBER_ANNOTATION_MACROS.has(candidate.name)) {
 		return next !== undefined && next.kind !== "literal" &&
 			![";", "}", "{", ":", "=", ",", "public", "private", "protected"].includes(next.text);
@@ -448,13 +505,16 @@ function exportSpecifierPosition(candidate: Candidate, tokens: Token[], source: 
 		return tokens[index - 2]?.text !== "enum" && !/[\r\n]/.test(source.slice(previous.end, next.start));
 	}
 	if (!declarationStart(tokens, index, source)) return false;
-	// Function exports precede a return type. Requiring a same-line parameter
-	// list is declarator evidence; uppercase field types are not erased.
+	// Function exports precede a return type and function name. Requiring two
+	// identifiers keeps a type such as MY_API followed by Function() intact.
+	let identifiers = 0;
 	for (let cursor = index + 1; cursor < tokens.length; cursor++) {
 		const current = tokens[cursor];
 		if (current.kind === "literal" || current.kind === "annotation" || current.kind === "macro") break;
+		if (/^[A-Za-z_]/.test(current.text)) identifiers++;
 		if (current.text === "(") {
-			return tokens[cursor + 1]?.text !== "*" && !/[\r\n]/.test(source.slice(candidate.start, current.start));
+			return identifiers >= 2 && tokens[cursor + 1]?.text !== "*" &&
+				!/[\r\n]/.test(source.slice(candidate.start, current.start));
 		}
 		if ([";", "{", "}", "=", ","].includes(current.text)) return false;
 	}
@@ -470,7 +530,7 @@ function declarationExportPrefix(macro: MacroCandidate, tokens: Token[], source:
 	if (!declarationStart(tokens, index - 1, source) || !/^[\t ]*$/.test(source.slice(previous.end, macro.start))) {
 		return undefined;
 	}
-	return { name: previous.text, start: previous.start, end: previous.end, token: previous };
+	return { name: previous.text, start: previous.start, end: previous.end, token: previous, arguments: [] };
 }
 
 function macroDeclarationPosition(
@@ -492,7 +552,7 @@ function macroDeclarationPosition(
 export function normalizeUnrealSource(source: string): UnrealNormalization | undefined {
 	const scanned = scan(source);
 	const openings = classOpenings(scanned.tokens, source);
-	const pairs = bracePairs(scanned.tokens, openings, namespaceOpenings(scanned.tokens, source));
+	const pairs = bracePairs(scanned.tokens, openings, namespaceOpenings(scanned.tokens, source), enumOpenings(scanned.tokens, source));
 	const verified = new Set<Candidate>();
 	for (const candidate of scanned.candidates) {
 		if (verifiedCandidate(candidate, scanned.tokens, pairs, source)) verified.add(candidate);
