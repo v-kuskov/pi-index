@@ -5,7 +5,7 @@ import Parser from "tree-sitter";
 import C from "tree-sitter-c";
 import Cpp from "tree-sitter-cpp";
 import Rust from "tree-sitter-rust";
-import { normalizeUnrealSource } from "./unreal.ts";
+import { normalizeEmptyBraceDefaultArguments, normalizeUnrealSource } from "./unreal.ts";
 import type { UnrealDeclaration, UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
@@ -25,6 +25,7 @@ type UnrealContext = {
 	macros: UnrealMacro[];
 	declarations: UnrealDeclaration[];
 	omitted: Set<Parser.SyntaxNode>;
+	conditionals: Parser.SyntaxNode[];
 };
 
 type LanguageDefinition = {
@@ -66,6 +67,7 @@ const CPP_CONTAINER_NODES = new Set([
 	"class_specifier",
 	"struct_specifier",
 ]);
+const CPP_CONDITIONAL_NODES = new Set(["preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"]);
 
 function hasErrorDeclarationDescendant(node: Parser.SyntaxNode): boolean {
 	return node.namedChildren.some((child) => {
@@ -328,6 +330,17 @@ function cEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection): Ent
 	return entries;
 }
 
+function cppMembers(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
+	return nodes.flatMap((node) => {
+		if (unreal && CPP_CONDITIONAL_NODES.has(node.type)) {
+			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal.conditionals.push(node);
+			return cppMembers(node.namedChildren, projection, unreal);
+		}
+		const entry = cppDeclaration(node, projection, unreal);
+		return entry ? [entry] : [];
+	});
+}
+
 function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, unreal?: UnrealContext): Entry | undefined {
 	if (omitUnrealDeclaration(node, unreal)) return undefined;
 	const declaration = unreal?.declarations.find((candidate) => candidate.start === node.startIndex);
@@ -362,10 +375,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 			section: "Namespaces",
 			text: header(node, projection),
 			range: projection.range(node),
-			children: (body?.namedChildren ?? []).flatMap((child) => {
-				const entry = cppDeclaration(child, projection, unreal);
-				return entry ? [entry] : [];
-			}),
+			children: cppMembers(body?.namedChildren ?? [], projection, unreal),
 		};
 	}
 	if (node.type === "field_declaration") {
@@ -403,10 +413,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 			section: "Types",
 			text: header(node, projection),
 			range: projection.range(node),
-			children: body.namedChildren.flatMap((child) => {
-				const entry = cppDeclaration(child, projection, unreal);
-				return entry ? [entry] : [];
-			}),
+			children: cppMembers(body.namedChildren, projection, unreal),
 		};
 	}
 	return undefined;
@@ -414,7 +421,8 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 
 function cppEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
 	return nodes.flatMap((node) => {
-		if (["preproc_ifdef", "preproc_if", "preproc_elif", "preproc_else"].includes(node.type)) {
+		if (CPP_CONDITIONAL_NODES.has(node.type)) {
+			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal?.conditionals.push(node);
 			return cppEntries(node.namedChildren, projection, unreal);
 		}
 		if (node.type === "preproc_include") {
@@ -456,15 +464,28 @@ function syntaxWarnings(
 export function indexSource(source: string, language: Language): string {
 	const definition = languages[language];
 	const parser = new Parser();
-	const normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
+	let normalized = language === "cpp" ? normalizeUnrealSource(source) : undefined;
+	if (normalized) {
+		const recovered = parse(parser, definition.grammar, normalized.text);
+		const text = normalizeEmptyBraceDefaultArguments(normalized.text, recovered.rootNode);
+		if (text !== normalized.text) normalized = { ...normalized, text };
+	}
 	const tree = parse(parser, definition.grammar, normalized?.text ?? source);
 	const projection = createSourceProjection(source, normalized?.exportRanges);
 	const unreal: UnrealContext | undefined = normalized
-		? { macros: normalized.macros, declarations: normalized.declarations, omitted: new Set() }
+		? {
+			macros: normalized.macros,
+			declarations: normalized.declarations,
+			omitted: new Set(),
+			conditionals: [],
+		}
 		: undefined;
 	const output = render(definition.walk(tree.rootNode.namedChildren, projection, unreal));
 	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal?.omitted);
 	if (unreal) {
+		for (const node of unreal.conditionals) {
+			warnings.push(`  C++ conditional branches not evaluated ${projection.range(node)}`);
+		}
 		for (const node of unreal.omitted) {
 			warnings.push(`  C++ omitted uncertain construct ${projection.range(node)}`);
 		}

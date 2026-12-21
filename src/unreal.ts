@@ -1,6 +1,8 @@
 // Copyright (C) 2026 v-kuskov/pi-index contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import type Parser from "tree-sitter";
+
 const ANNOTATION_MACROS = new Set([
 	"UCLASS",
 	"USTRUCT",
@@ -536,4 +538,36 @@ export function normalizeUnrealSource(source: string): UnrealNormalization | und
 		exportRanges: exports.map((candidate) => ({ start: candidate.start, end: candidate.end })),
 		declarations: declarations.map(({ start, end, text }) => ({ start, end, text })),
 	};
+}
+
+// Tree-sitter-cpp recovers an empty braced default as a compound literal with
+// a missing type. Replace only that initializer with a same-length numeric
+// literal in the parse buffer; entries are still projected from original source.
+export function normalizeEmptyBraceDefaultArguments(source: string, root: Parser.SyntaxNode): string {
+	const ranges = root.descendantsOfType("compound_literal_expression").flatMap((node) => {
+		const parameter = node.parent;
+		const type = node.childForFieldName("type");
+		const initializer = node.childForFieldName("value");
+		if (parameter?.type !== "optional_parameter_declaration" ||
+			parameter.childForFieldName("default_value")?.id !== node.id ||
+			type?.type !== "type_identifier" || !type.isMissing ||
+			initializer?.type !== "initializer_list" || initializer.namedChildren.length !== 0 ||
+			!/^\{\s*\}$/.test(source.slice(initializer.startIndex, initializer.endIndex))) {
+			return [];
+		}
+		return [{ start: initializer.startIndex, end: initializer.endIndex }];
+	});
+	let text = "";
+	let offset = 0;
+	for (const range of ranges) {
+		text += source.slice(offset, range.start);
+		const replacement = source.slice(range.start, range.end).replace(/[^\r\n]/g, " ");
+		text += `0${replacement.slice(1)}`;
+		offset = range.end;
+	}
+	text += source.slice(offset);
+	if (text.length !== source.length || text.replace(/[^\r\n]/g, "") !== source.replace(/[^\r\n]/g, "")) {
+		throw new Error("Empty-brace default normalization changed source coordinates");
+	}
+	return text;
 }
