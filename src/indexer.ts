@@ -10,6 +10,10 @@ import type { UnrealDeclaration, UnrealMacro } from "./unreal.ts";
 
 const MAX_BYTES = 32768;
 const MAX_LINES = 1000;
+const MAX_WARNINGS = 100;
+const WARNING_BYTE_BUDGET = 8192;
+const MIN_INDEX_BYTES = 1024;
+const WARNING_SUMMARY = "  ... more recovery warnings omitted ...";
 const OMISSION = "... [index truncated] ...";
 
 type Language = "c" | "cpp" | "rust";
@@ -237,16 +241,6 @@ function render(entries: Entry[]): string {
 	return `${sections.join("\n\n")}\n`;
 }
 
-function truncate(output: string): string {
-	let lines = output.split("\n");
-	if (lines.length <= MAX_LINES && Buffer.byteLength(output) <= MAX_BYTES) return output;
-	lines = lines.slice(0, MAX_LINES - 2);
-	while (lines.length > 0 && Buffer.byteLength(`${lines.join("\n")}\n${OMISSION}\n`) > MAX_BYTES) {
-		lines.pop();
-	}
-	return `${lines.join("\n")}\n${OMISSION}\n`;
-}
-
 function rustMembers(node: Parser.SyntaxNode, projection: SourceProjection): Entry[] {
 	const body = node.childForFieldName("body");
 	return (body?.namedChildren ?? []).filter((child) => {
@@ -330,18 +324,64 @@ function cEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection): Ent
 	return entries;
 }
 
-function cppMembers(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
-	return nodes.flatMap((node) => {
-		if (unreal && CPP_CONDITIONAL_NODES.has(node.type)) {
-			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal.conditionals.push(node);
-			return cppMembers(node.namedChildren, projection, unreal);
+function cppDeclarations(
+	nodes: Parser.SyntaxNode[],
+	projection: SourceProjection,
+	unreal: UnrealContext | undefined,
+	topLevel: boolean,
+): Entry[] {
+	const entries: Entry[] = [];
+	let previous: Parser.SyntaxNode | undefined;
+	let previousOmitted: boolean = false;
+	for (const node of nodes) {
+		if (CPP_CONDITIONAL_NODES.has(node.type) && (topLevel || unreal)) {
+			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal?.conditionals.push(node);
+			entries.push(...cppDeclarations(node.namedChildren, projection, unreal, topLevel));
+			previous = undefined;
+			previousOmitted = false;
+			continue;
 		}
-		const entry = cppDeclaration(node, projection, unreal);
-		return entry ? [entry] : [];
-	});
+		if (topLevel && node.type === "preproc_include") {
+			entries.push({ section: "Includes", text: clean(projection.text(node)), range: projection.range(node) });
+			previous = undefined;
+			previousOmitted = false;
+			continue;
+		}
+		// Recovery can split one uncertain declaration into several clean-looking
+		// siblings. Only suppress a continuation with a structural attachment;
+		// an unrelated declaration on the next line remains trustworthy.
+		const continuation: boolean = previous !== undefined && previousOmitted && CPP_DECLARATION_NODES.has(node.type) &&
+			(previous.type !== "expression_statement" &&
+				(previous.endPosition.row === node.startPosition.row || previous.type === "template_declaration" ||
+					(CPP_CONDITIONAL_NODES.has(previous.parent?.type ?? "") &&
+						node.startPosition.row === previous.endPosition.row + 1)) ||
+				(previous.type === "expression_statement" && !projection.text(previous).trimEnd().endsWith(";") &&
+					node.startPosition.row === previous.endPosition.row + 1 &&
+					["class_specifier", "struct_specifier", "enum_specifier"].includes(node.type)));
+		const omittedBefore = unreal?.omitted.size ?? 0;
+		const entry: Entry | undefined = continuation ? undefined : cppDeclaration(node, projection, unreal);
+		if (continuation) unreal?.omitted.add(node);
+		if (entry) entries.push(entry);
+		previous = node;
+		previousOmitted = !continuation && entry === undefined && (unreal?.omitted.size ?? 0) > omittedBefore;
+	}
+	return entries;
+}
+
+function cppMembers(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
+	return cppDeclarations(nodes, projection, unreal, false);
 }
 
 function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, unreal?: UnrealContext): Entry | undefined {
+	// An aggregate declaration can carry the error from one of its members.
+	// Delegate to the type so recovery is applied to that member, not the
+	// trustworthy aggregate and its siblings.
+	if (unreal && node.hasError && (node.type === "declaration" || node.type === "field_declaration")) {
+		const type = node.childForFieldName("type");
+		if (type && ["class_specifier", "struct_specifier", "enum_specifier"].includes(type.type)) {
+			return cppDeclaration(type, projection, unreal);
+		}
+	}
 	if (omitUnrealDeclaration(node, unreal)) return undefined;
 	const declaration = unreal?.declarations.find((candidate) => candidate.start === node.startIndex);
 	if (declaration && (node.type === "declaration" || node.type === "field_declaration")) {
@@ -420,17 +460,7 @@ function cppDeclaration(node: Parser.SyntaxNode, projection: SourceProjection, u
 }
 
 function cppEntries(nodes: Parser.SyntaxNode[], projection: SourceProjection, unreal?: UnrealContext): Entry[] {
-	return nodes.flatMap((node) => {
-		if (CPP_CONDITIONAL_NODES.has(node.type)) {
-			if (node.type === "preproc_if" || node.type === "preproc_ifdef") unreal?.conditionals.push(node);
-			return cppEntries(node.namedChildren, projection, unreal);
-		}
-		if (node.type === "preproc_include") {
-			return [{ section: "Includes" as const, text: clean(projection.text(node)), range: projection.range(node) }];
-		}
-		const entry = cppDeclaration(node, projection, unreal);
-		return entry ? [entry] : [];
-	});
+	return cppDeclarations(nodes, projection, unreal, true);
 }
 
 const languages: Record<Language, LanguageDefinition> = {
@@ -443,13 +473,13 @@ function syntaxWarnings(
 	node: Parser.SyntaxNode,
 	label: string,
 	projection: SourceProjection,
-	omitted?: Set<Parser.SyntaxNode>,
+	unreal?: UnrealContext,
 ): string[] {
-	if (!node.hasError) return [];
 	const warnings: string[] = [];
 	function visit(current: Parser.SyntaxNode): void {
-		if (omitted?.has(current)) {
+		if (unreal?.omitted.has(current)) {
 			if (current.hasError) warnings.push(`  ${label} syntax recovery ${projection.range(current)}`);
+			warnings.push(`  ${label} omitted uncertain construct ${projection.range(current)}`);
 			return;
 		}
 		if (current.type === "ERROR" || current.isMissing) {
@@ -459,6 +489,51 @@ function syntaxWarnings(
 	}
 	visit(node);
 	return warnings;
+}
+
+function truncateLines(output: string, maxLines: number, maxBytes: number, marker: string): string {
+	let lines = output.split("\n");
+	if (lines.length <= maxLines && Buffer.byteLength(output) <= maxBytes) return output;
+	lines = lines.slice(0, Math.max(0, maxLines - 2));
+	while (lines.length > 0 && Buffer.byteLength(`${lines.join("\n")}\n${marker}\n`) > maxBytes) lines.pop();
+	return `${lines.join("\n")}\n${marker}\n`;
+}
+
+function truncate(output: string): string {
+	return truncateLines(output, MAX_LINES, MAX_BYTES, OMISSION);
+}
+
+function fitWarnings(lines: string[], maxLines: number, maxBytes: number): string {
+	const complete = `${lines.join("\n")}\n`;
+	if (lines.length < maxLines && Buffer.byteLength(complete) <= maxBytes) return complete;
+	// Keep both ends of the source visible; the count accounts for every hidden
+	// warning instead of deduplicating damaged declarations.
+	let first = Math.min(lines.length, Math.ceil((maxLines - 1) / 2));
+	let last = Math.min(lines.length - first, Math.floor((maxLines - 1) / 2));
+	while (first + last > 0) {
+		const kept = [...lines.slice(0, first), ...lines.slice(lines.length - last)];
+		const hidden = lines.length - kept.length;
+		const candidate = [...kept, `  ... ${hidden} more recovery warnings omitted ...`].join("\n") + "\n";
+		if (Buffer.byteLength(candidate) <= maxBytes) return candidate;
+		if (first >= last && first > 0) first--;
+		else if (last > 0) last--;
+	}
+	return Buffer.byteLength(WARNING_SUMMARY) + 1 <= maxBytes ? `${WARNING_SUMMARY}\n` : "";
+}
+
+function renderWithWarnings(output: string, warnings: string[]): string {
+	if (warnings.length === 0) return truncate(output);
+	const header = "Tree-sitter warnings (index may be incomplete; not compiler diagnostics):\n";
+	const warningBytes = Math.min(
+		WARNING_BYTE_BUDGET,
+		Math.max(Buffer.byteLength(WARNING_SUMMARY) + 1, MAX_BYTES - MIN_INDEX_BYTES - Buffer.byteLength(header) - 2),
+	);
+	const bounded = fitWarnings(warnings, MAX_WARNINGS + 1, warningBytes);
+	const prefix = `${header}${bounded}\n`;
+	const indexBytes = Math.max(MIN_INDEX_BYTES, MAX_BYTES - Buffer.byteLength(prefix));
+	const indexLines = Math.max(2, MAX_LINES - prefix.split("\n").length + 1);
+	const index = truncateLines(output, indexLines, indexBytes, OMISSION);
+	return truncate(`${prefix}${index}`);
 }
 
 export function indexSource(source: string, language: Language): string {
@@ -481,16 +556,11 @@ export function indexSource(source: string, language: Language): string {
 		}
 		: undefined;
 	const output = render(definition.walk(tree.rootNode.namedChildren, projection, unreal));
-	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal?.omitted);
+	const warnings = syntaxWarnings(tree.rootNode, definition.label, projection, unreal);
 	if (unreal) {
 		for (const node of unreal.conditionals) {
 			warnings.push(`  C++ conditional branches not evaluated ${projection.range(node)}`);
 		}
-		for (const node of unreal.omitted) {
-			warnings.push(`  C++ omitted uncertain construct ${projection.range(node)}`);
-		}
 	}
-	if (warnings.length === 0) return truncate(output);
-	const header = `Tree-sitter warnings (index may be incomplete; not compiler diagnostics):\n${warnings.join("\n")}\n\n`;
-	return truncate(`${header}${output}`);
+	return renderWithWarnings(output, warnings);
 }
